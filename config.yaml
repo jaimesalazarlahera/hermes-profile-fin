@@ -78,7 +78,7 @@ plugins:
 model:
   # Default model to use (can be overridden with --model flag)
   # Both "default" and "model" work as the key name here.
-  default: "gpt-5.6-luna"
+  default: "upstage/solar-mini4:free"
 
   # Inference provider selection:
   #   "auto"         - Auto-detect from credentials (default)
@@ -110,11 +110,11 @@ model:
   #   It works with both no-auth and auth-enabled server modes.
   #
   # Can also be overridden for a single invocation with the --provider flag.
-  provider: "openai-codex"
+  provider: "nous"
 
   # API configuration (falls back to OPENROUTER_API_KEY env var)
   # api_key: "your-key-here"  # Uncomment to set here instead of .env
-  base_url: "https://chatgpt.com/backend-api/codex"
+  base_url: "https://inference-api.nousresearch.com/v1"
 
   # Stream API responses from the provider (default: true). The agent core
   # prefers streaming for every turn — subagents included — for liveness
@@ -415,7 +415,7 @@ model:
 # is spawned with the bundled sdlc-review skill and can approve, request changes
 # back to the original implementer, or escalate a genuine external blocker.
 # Disable this only when every review is performed manually from the dashboard.
-  api_mode: codex_responses
+  api_mode: chat_completions
 kanban:
   review_dispatch: true
 
@@ -2515,3 +2515,7 @@ web_extract:
 providers:
   nous:
     request_timeout_seconds: 300
+command_allowlist:
+  - execute_code
+  - script execution via -e/-c flag
+  - script execution via heredoc

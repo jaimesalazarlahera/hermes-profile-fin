@@ -27,10 +27,11 @@ Load this skill when the user asks to inspect a Trading 212 account, research ca
 - Distinguish Trading 212 order lifecycle status from run provenance: API `NEW` means an unfilled order, not an order created by the current run. Render existing unfilled orders as `PENDING` in the **Open orders** section, and reserve New orders this run for orders actually placed during this execution.
 - **Short-term bracket-exit mode is active for this cron** — allow both stocks and ETFs. Every filled buy receives one full-position GTC take-profit sell limit and one full-position GTC stop-market sell at the configured percentages from the actual average fill, unless protective sell orders already exist.
 - **Distribution policy comes from the instrument name, never the ticker suffix.** Trading 212 suffixes encode the listing venue (`d`=Xetra, `a`=Amsterdam, `l`=London, `s`=Swiss, `m`=Milan, ...), NOT Acc/Dist: e.g. `VWCEd_EQ` and `CEBZd_EQ` are accumulating, `VUSAa_EQ` and `VWRLa_EQ` are distributing. The authoritative markers are `(Dist)` / `(Acc)` in the catalogue `name` field.
-- **Cash-withdrawal objective: prefer distributing ETF share classes.** When catalogue matches are ambiguous, resolve deterministically: account-currency settlement first, then `(Dist)` share class, then exact ISIN/ticker; same-ISIN listings on different venues are the same share class and tie-break by ticker. A uniquely matched accumulating ETF is swapped to its distributing sibling (same fund name, same currency, single ISIN) when one exists. Never guess an identity outside the verified catalogue.
+- **Cash-withdrawal objective: prefer distributing ETF share classes.** When catalogue matches are ambiguous, resolve deterministically: account-currency settlement first, then `(Dist)` share class, then exact ISIN/ticker; same-ISIN listings on different venues are the same share class and tie-break by ticker. A uniquely matched accumulating ETF is swapped to its distributing sibling (same fund name, same currency, single ISIN) when one exists. When the swap lands on a sibling listed on a different venue, re-derive the exchange/venue from the sibling's ticker suffix and carry every identity field (ticker, ISIN, exchange) from the resolved sibling — never inherit the original's exchange, or candle and order resolution targets a listing that does not exist and reports `no explicitly verified symbol`. Never guess an identity outside the verified catalogue.
 - **Trading 212 has no native OCO/bracket endpoint in the equity API.** The two exits are independent orders. Reconcile every run, cancel orphaned sibling exits after one fills, verify cancellation, and stop on uncertain cancellation state.
-- **Non-JSON MCP write responses retry with the same contract as 429s.** Trading 212's free tier also returns `non-JSON data` for ordinary tool calls (rate limit, gateway blip, upstream format change), e.g. `place_limit_order` returned `HTTP/1.1 400 Bad Request` with an empty body. Bounded retry (4 attempts, 2s → 4s → 8s, cap 30s) applies to these too, and any 4xx that is purely a payload/broker-rule validation (e.g. `price too far`, invalid quantity, unknown ticker) is non-retryable — but even those must not abort the whole run: record the order as `REJECTED_BY_BROKER` / `ERROR` with ticker, quantity, limit, and the broker response, and keep executing the remaining orders. A single failed placement must never turn the whole execution into a failed run; the run reports, then moves on.
-- **Per-order failure handling.** When a placement write or its readback exhausts retries, append `{"ticker": ..., "status": "REJECTED_BY_BROKER"|... , "reason": ...}` to this run's results instead of raising. The rendered report lists these rows under **Orders this run** and continues with the remaining orders.
+- **Broker non-JSON writes: reject, retain raw, continue.** `place_limit_order`, after 4 bounded retries (2s → 4s → 8s, cap 30 s), returning non-JSON data is recorded as `REJECTED_BY_BROKER` with `reason: place_limit_order returned non-JSON data`; the raw broker response is retained in the run result as `diagnostic`. The rendered report MUST show this diagnostic in the **Orders this run** section directly under the `REJECTED_BY_BROKER` row, with a `• raw broker response:` line, so the broker's rejection reason and any unparseable response body are visible to the user. The same record shape applies to other 4xx payload/broker-rule rejections (`price too far`, unknown ticker, ...) — non-retryable, deterministic. A single failed placement must never turn the whole execution into a failed run; the run reports, then moves on.
+- **Per-order failure handling.** When a placement write or its readback exhausts retries, append `{"ticker": ..., "status": "REJECTED_BY_BROKER"|... , "reason": ...}` to this run's results instead of raising. The rendered report lists these rows under **Orders this run** and continues with the remaining orders. Market order stop-loss exits take a different court: the broker's 2xx is the execution confirmation and a lost or non-JSON read-back is a platform quirk — it is recorded as `STOP_LOSS_PLACED` with the explanation in the note, never as an order error. Full rules and rendering examples are in `references/market-order-exit.md`.
+- **Broker-side acceptance of a 2xx write.** A 2xx placement write is the broker's acceptance, regardless of the shape of the response body. A limit order that lands on a non-JSON/unknown body (`place_limit_order` → UnknownWriteState, non-JSON data, empty body) is recorded as `PLACED` with an explanation note — never `REJECTED_BY_BROKER`, never retried. A stop-loss market sell whose read-back is empty/non-JSON/not-found records `STOP_LOSS_PLACED` with a note and the run continues — never an order `ERROR`, never a retry of a 2xx acceptance (see `references/market-order-exit.md` and `references/broker-rejection-flow.md`). Retries apply only to transient transport failures (429/408/425/5xx/timeout/network).
 - **Report tickers are suffix-stripped** — display `VUAA`, not `VUAAm_EQ` — via `_strip_ticker_suffix` in the report template; underlying instrument identity (ISIN/price/quantity) preserves the full Ticker.
 - **Pre-trade lot gate before placement:** before every buy order reaches `place_limit_order`, compute the instrument's minimum tradable lot from its account catalogue record (`minTradeQuantity` / `min_trade_quantity`) and deterministically reject anything below it as a `REJECTED_BY_BROKER` row — no broker call for that order:
 
@@ -45,7 +46,16 @@ Load this skill when the user asks to inspect a Trading 212 account, research ca
 
   A catalogue entry with `minTradeQuantity` unset is *unknown*, not *zero*: never hard-block on an absent minimum, log the miss, and let the broker's own rule layer be the fallback. This gate is why an order below the account tradable minimum (IWLEq_EQ ≈ 0.09900500 shares ≈ €1.00) was refused before it ever reached the broker. The gate lives in `scripts/t212_portfolio_automation.py`, `execute_orders`; report carry-over follows `references/broker-rejection-flow.md`.
 
-- **Deterministic Telegram delivery:** send the renderer's stdout verbatim as the only message content. Do not add a preamble, code fence, verification footer, or explanatory wrapper, because Telegram formatting can make a correct template appear to differ.
+- **Live pre-flight tradability gate before placement:** before any buy order reaches `place_limit_order`, check the instrument is tradable on the live broker. The account instrument catalogue is a cached static reference and carries no live-tradable flag, so a listed fund can be present in the catalogue yet rejected by the broker as delisted, suspended, or venue/currency mismatched. Implement the gate in `scripts/t212_portfolio_automation.py`:
+
+  1. Derive the account currency from the catalogue: from the matching catalogue record's `currencyCode` / `currency` field, defaulting to `EUR`.
+  2. Call the async `_instrument_is_tradable(session, ticker, currency)`. It queries the broker's live `search_instrument` gateway with the ticker, and returns `True` only when the broker's response includes a `primaryExchange` AND the currency matches the account currency.
+  3. If `_instrument_is_tradable` returns `False` (broker explicitly rejects the instrument), record a deterministic `REJECTED_BY_BROKER` row with `reason: "instrument cannot be traded"` and `continue` — never send the order to the broker.
+  4. On any exception (transport, timeout, transient failure), return `True` and proceed: a transient failure means "unknown", not "not tradable", and silently skipping a real rejection would hide the actual problem. Treat a transient pre-flight failure as "possible", not "no".
+
+  The pre-flight runs after the min-lot gate and before `place_limit_order`, so a non-tradable instrument is filtered deterministically with zero broker calls.
+
+- **Deterministic Telegram delivery:** send the renderer's stdout verbatim as the only message content. Do not add a preamble, code fence, verification footer, or explanatory wrapper, because Telegram formatting can make a correct template appear to differ. All trading-212 delivery likewise starts immediately with the result: short bullets, no recap prose, no footer text, and one-word confirmations are acceptable for yes/no or state questions. No preamble, no code fence, no verification footer — the rendered report IS the message.
 - **Research-quality gate:** Before the selector sees web-search results or extracted content, filter out known junk pages (interstitials such as Relevance Inspector and Forwarding/Connecting markers, short/error-page fragments, rows whose title is the search query itself) and deduplicate by URL + normalized content hash. Require real readable content over 200 characters per item. Do **not** rescan junk/interstitial pages — they do not become readable on re-scrape, so only transient 429/408/425/5xx/timeout/network failures are retried. A low-signal study renders with a stated status (e.g. `Extraction: succeeded (low signal: N quality sources)`), and the reason is written to the report — never silently converted into an empty run.
 - **Extraction target rotation:** research extraction targets rotate toward structured, readable sources (fund factsheets, comparison pages, ETF explorers) over generic pages, up to 6 non-junk URLs quality-ranked, so the selector receives evidence rather than decision-page noise.
 - **Verify the research gate end to end before declaring it fixed:** run the quality tests with `/opt/hermes/.venv/bin/python` and the profile user-site `PYTHONPATH`, use `unittest discover` rather than executing function-style test files directly, run the live research command, and then invoke the cron wrapper once. Confirm the research JSON has usable sources and the cron log has no placement, rejection, extraction, selector, or runner errors; a successful compile alone is insufficient.
@@ -76,7 +86,7 @@ The research-quality gate lives in `references/research-quality-gate.md` (junk-m
 - Make dry-run the default for new or unapproved runners; once the user authorizes scheduled execution, the cron wrapper must pass `--execute`. Treat the configured `ENVIRONMENT` as the authoritative demo/live target, not as a substitute for the execution flag; require a separate explicit live-environment approval gate.
 - **Selector constraints should be calibrated to the model, not assumed strict.** The default selector is conservative and may reject candidates that are technically valid. After an empty `{"candidates": []}` result, relax constraints in this order: (1) allocation upper bound `0 < x <= 1`; (2) accept ISIN-exact or partial ticker match; (3) widen context only to verified working bounds. Re-validate every candidate through the cached Trading 212 catalogue after relaxation — never accept a candidate the model fabricates.
 - When using scripted candidate selection, maintain a profile-owned Trading 212 instrument catalogue cache keyed by environment (for example `$HERMES_HOME/cache/trading212/instruments-demo.json`); store `fetched_at`, environment, count, and raw records, write updates atomically, refresh it about every 24 hours, and use its exact ticker/ISIN records for the current EUR ETF universe. The catalogue cache (e.g. $HERMES_HOME/cache/trading212/instruments-live.json) holds fetched_at, environment, count and raw records; it refreshes weekly (7-day TTL) on a live fetch and is never used for new orders once the live data is older. Force-refresh the catalogue after an unknown ticker or broker rejection. Never let the model invent identifiers from web research or memory.
-- **Choose and verify the selector model through cron configuration, not source edits.** For this no-agent script job, set the job pin with `hermes cron edit <job_id> --model <model> --provider <provider>`; the cron wrapper must pass those fields to `t212_llm.py`. Clear both fields to follow the profile default. Keep the adapter's `--model`/`--provider` options generic and never hardcode a model in the script. Log the effective model/provider in the per-run log before execution so a Desktop-triggered run can be verified, not merely inferred from dashboard state.
+- **Choose and verify the selector model through cron configuration, not source edits.** For this no-agent script job, set the job pin with `hermes cron edit <job_id> --model <model> --provider <provider>`; the cron wrapper must pass those fields to `t212_llm.py`. Clear both fields to follow the profile default. The `--model` value is the full inference model ID, not a bare name — e.g. `upstage/solar-mini4:free` paired with `--provider nous` — so a bare `solar-mini` won't resolve. After a pin change, smoke-test before the next scheduled run with `hermes chat -q "Reply with exactly: OK" --model <m> --provider <p> --oneshot --format text` from the profile root, and confirm the effective pin in `cron/jobs.json` (`model`, `provider`) or the run log's `[t212] selector model:` line; a scheduler `ok` status alone doesn't prove the pin took. Keep the adapter's `--model`/`--provider` options generic and never hardcode a model in the script. Log the effective model/provider in the per-run log before execution so a Desktop-triggered run can be verified, not merely inferred from dashboard state.
 - **Keep the selector call bounded and tool-free.** Send one compact prompt (account state + research + candle status) and require JSON-only output. Keep account state, research, and ticker context within verified model limits; use the job's configured model/provider explicitly. On timeout, non-zero exit, or malformed output, fail the run with a non-zero status and include the raw selector output or timeout diagnostics (tail-truncated); never convert an unavailable selector into a silent empty candidate list or a false successful report.
 
 - **LLM selector retries with classified failures.** The free-tier LLM selector (Nous API via `hermes chat`) can be slow or fail to start. Retry transient timeouts and gateway/network failures with bounded backoff: 4 attempts, delays 5s → 10s → 20s (capped at 30s), printing each retry to stderr. On the final attempt, fail nonzero with a classified diagnostic; never convert a hard gateway, permission, nonzero-exit, or malformed-JSON error into a generic timeout or a normal empty-candidate report.
@@ -96,7 +106,12 @@ The research-quality gate lives in `references/research-quality-gate.md` (junk-m
 ```
 
 Only include this section when `llm_timed_out` is true — do not add it for normal empty-candidate results. Only expand context after the model returns `{"candidates": []}` with no timeout.
-- **The Trading 212 free API rate-limits aggressively (roughly 15–30 requests per minute).** The free-tier Pro account with pending orders generates ~21 sequential MCP calls per run (5 in account collection + 7 per order × 3 orders). When a call returns HTTP 429, do not abort: retry with bounded exponential backoff (2s → 4s → 8s → cap 30s), printing each retry to stderr. Implement this in the MCP wrapper so the retry policy is shared across the whole pipeline, not duplicated per call site. The pipeline must survive three consecutive 429s before giving up.<br>
+
+- **Urgent sells (stop losses + protective exits) run BEFORE the research/LLM phase.** Phase 0 of the runner (`run_exit_review`) executes stop-loss actions and protective-exit orders up front, before the slow research/LLM candidate phase. This is the SELL part of the pipeline and must never wait on the 600s LLM selector's retries or timeouts. The report renders both the urgent-sells section and the research section, so a run reports urgent sells even when the selector failed. A failed selector is a candidate shortfall, not a stop-loss determination: withdrawals and stops are checked against account state regardless of the selector's verdict.
+- **Verify the stop-loss review on the failure path with the deterministic probe** `scripts/probe-failing-llm-stop-loss.py` (run with the profile venv python, dry-run, no broker). It monkeypatches the runner's I/O layer (mcp.client.stdio.stdio_client, ClientSession, _mcp_call, load_instrument_catalog, run_research, _resolve_candles), replays the real post-LLM chain with the failing selector fixture (`scripts/failing-selector.py`), and asserts the stop-actions were reviewed and the report rendered with the Failed judgment.
+- **Do not shrink the selector budget again to make it stop at the LLM step.** The 600s timeout and 4-attempt back-off exist so a slow free-tier model never fails a run because of a prompt that was cut off mid-thought; the stop-loss contract above is what keeps those failures from going unreported.
+
+ The free-tier Pro account with pending orders generates ~21 sequential MCP calls per run (5 in account collection + 7 per order × 3 orders). When a call returns HTTP 429, do not abort: retry with bounded exponential backoff (2s → 4s → 8s → cap 30s), printing each retry to stderr. Implement this in the MCP wrapper so the retry policy is shared across the whole pipeline, not duplicated per call site. The pipeline must survive three consecutive 429s before giving up.<br>
 - **Account state is fetched once for planning and reconciled once after buys.** `collect_state` supplies the initial plan; do not re-fetch account data inside each order loop. After buy placement, perform one fresh collection before planning take-profit sells so same-run fills and changed reservations are visible.
 
 ## Hermes config and toolchain setup (one-time)
@@ -162,13 +177,24 @@ fixable failure; do not jump ahead to later phases.
 ## Procedure
 
 0. **Validate profile portability before execution.** Confirm `HERMES_HOME` is the intended profile, audit executable source and launcher paths for stale profile names, verify the MCP launcher interpreter and `pydantic_core` import, and run a read-only MCP collection before enabling `--execute`. For a manually triggered live cron-wrapper run, invoke it through Python from the profile root (`T212_ALLOW_LIVE=1 python scripts/t212_portfolio_automation_cron.py`) rather than relying on the wrapper's executable bit; verify the live gate is explicitly enabled before allowing writes.
-1. **Load metadata and account context.** Load the environment-keyed instrument catalogue from the profile cache once per run; refresh when older than the weekly TTL (7 days); fall back only to a bounded-age stale copy (hard max 7 days) for research only - never place orders from a catalogue older than the fresh fetch. Then fetch account info, cash, portfolio summary, all open positions, all pending orders, and recent activity. Record base currency, available cash, invested value, position count, and existing exposure. **Account state and catalogue are fetched once at the start and cached** — never issue repeated per-candidate metadata lookups or re-fetch account state inside order loops.
+
+### Catalogue force-refresh (outer_guard for a 'cache'/'stale-cache' catalogue — the user-visible fix for "catalogue refresh is stuck")
+
+Use when a run prints `instrument catalogue: N records (cache)`, a run reports a catalogue older than expected, or an unknown-ticker/broker-rejection run requires a re-fetch.
+
+1. Locate the environment-keyed catalogue: `$HERMES_HOME/cache/trading212/instruments-{env}.json`. `env` is the `ENVIRONMENT` value of `mcp_servers.trading212.env` in config.yaml (this profile: `live`). Record the file mtime and the cached `fetched_at` so the new fetch can be compared against it.
+2. Delete the stale catalogue: `rm -f $HERMES_HOME/cache/trading212/instruments-{env}.json`.
+3. Run the fetch function standalone, exactly as the cron job loads the catalogue: from the profile root, with the profile venv python (`$HERMES_HOME/.t212venv/bin/python`), and `$HERMES_HOME/scripts` on `sys.path`. The support file `scripts/refresh-catalogue.py` opens a trading212-mcp-server stdio session and calls `load_instrument_catalog(session, HOME, env)`; it prints the pipeline's source vocabulary on one line (`source=refreshed|cache|stale-cache`), the record count, and any error traceback.
+4. Expected outcome: `source=refreshed`, record count ≈ 17k for this environment, `fetched_at` right now, and a freshly rewritten `instruments-live.json`. Anything else means the live fetch failed silently — treat the catalogue as unfit for new orders and report the failure; do not continue with the old file.
+5. Verify the new data without deleting it: re-run the pipeline's own cache reader (`load_instrument_catalog`, no deletion) and confirm it returns the refreshed records; confirm the account tickers (VUSA/VUSAl_EQ, EUR-settled `name` entries with `(Dist)`/`(Acc)` markers) resolve to ticker+ISIN records.
+
+- `minTradeQuantity` is part of the catalogue payload (`minTradeQuantity`/`min_trade_quantity` per record) and is loaded together with the catalogue. Verify it per record after every force-refresh: this profile's LIVE catalogue currently carries no `minTradeQuantity` value on any record, so the pre-trade lot gate rejects nothing for this account today. An unset value means *unknown*, not *zero*, and never blocks an order by itself.
 2. **Research current conditions.** Run the deterministic research command (web_search + web_extract) to gather current conditions and candidate tickers. Research supplies evidence; it does not choose tickers.
 3. **Merge candidate tickers from 2 sources.** Source 1: existing open positions and pending orders (guaranteed tradeable). Source 2: research candidates from news/trends. Resolve exact trading instruments from Trading 212 metadata.
 4. **Resolve candles.** Build the union of all open-position tickers, all pending-order tickers, and research-selected tickers; resolve missing Trading 212 metadata before collection; then invoke the candle collector once for the complete union. Record per-symbol provider, bar count, latest date, and error. A run with no new orders must still report candles for the account-source tickers.
 5. **Bounded LLM selector call.** Resolve the selector model/provider from the cron job configuration, send one compact tool-free prompt (account state + research + candle status), and require JSON-only output. Accept an explicit empty `{"candidates": []}` result and relax constraints in order (1) allocation_pct upper bound `0 < x <= 1`; (2) ISIN-exact OR partial ticker match; (3) widen context only to verified working bounds. Treat timeout, non-zero exit, or malformed output as a failed run and preserve the raw selector output tail in diagnostics.
 6. **Order planning.** Build the order plan from new candidates only (exclude already-positioned/pending tickers). Validate sizes against cached cash and check duplicates. Hard-gate each candidate against the account instrument catalogue before sizing (see `references/order-planning-gate.md`): exactly one tradable record must match — exact ticker OR exact ISIN, type ETF/STOCK, EUR settlement. Zero matches, ambiguous duplicates, or a non-ETF/STOCK record are deterministic rejections at this point (`<ticker>: <reason>`), never broker calls; on an unknown ticker or a broker rejection, re-load (force-refresh) the catalogue and re-plan instead of retrying the same sized order.
-7. **Order execution.** Reconcile cash, positions, and pending orders immediately before writes. For each new BUY, call `place_limit_order` and `fetch_order`; do not re-fetch account state inside the order loop. After all buys, collect state once, cancel orphaned sibling exits, then build TP/SL exits from actual average fills and existing SELL orders. Place one full-position GTC SELL limit plus one full-position GTC SELL stop per eligible position and read back every write. If the second bracket leg fails, cancel the first before failing the run.
+- **Order execution.** Reconcile cash, positions, and pending orders immediately before writes. For each new BUY, call `place_limit_order` and `fetch_order`; do not re-fetch account state inside the order loop. After all buys, collect state once, cancel orphaned sibling exits, then build TP/SL exits from actual average fills and existing SELL orders. Place one full-position GTC SELL limit plus one full-position GTC SELL stop per eligible position, and read back every write. If the second bracket leg fails, cancel the first before failing the run. Market sell stop-loss exits: a 2xx placement is the execution confirmation; a lost or non-JSON read-back is a platform quirk and is recorded as `STOP_LOSS_PLACED` (see `references/market-order-exit.md`), never as an order error.
 8. **Render and deliver.** Render the standardized report template (see Template format section below). Include BUY and SELL orders separately. No preamble, no Telegram snapshot, no verification footer.
 
 ### MCP connection handling (stdioClient async-with pattern)
@@ -205,7 +231,7 @@ Usage of the non-float form (`f"...@ €{price:.4f}..."`) on a `str` raises `Val
 
 ## Standardized completion report
 
-The body follows the Telegram run-template. The report must start immediately with the title line `Trading 212 Run (DEMO / LIVE) - [TIMESTAMP]` — no preamble, no Telegram snapshot, no verification footer. After the Sources block, stop; do not add any closing text.
+The body follows the Telegram run-template. The report must start immediately with the title line `Trading 212 Run (DEMO / LIVE) - [TIMESTAMP]` — no preamble, no Telegram snapshot, no verification footer. The rendered report ends after **Next actions**; the **Sources** block is run metadata retained internally in the run's results only — it is never rendered into the Telegram message. Do not add any closing text.
 
 **Trading 212 Run (DEMO / LIVE) - [TIMESTAMP]**
 
@@ -233,7 +259,7 @@ Only add per-symbol candle errors or extraction diagnostics when a problem exist
 **Sources**
 [attribution per source]
 
-End the report at the end of the Sources block — do not add any footer, verification note, or extra closing text.
+End the report at the end of **Next actions** — do not add any footer, verification note, or extra closing text.
 
 ### Report template updates
 
@@ -257,6 +283,8 @@ End the report at the end of the Sources block — do not add any footer, verifi
 - **Do not place the next tranche from stale balance data** — blocked funds and fills change buying power, so re-fetch cash and orders immediately before sizing.
 - **Do not claim a free candle source is working because a fallback returned data** — require a real, parseable response from the named primary source and report the fallback/provider failure distinctly.
 - **Do not infer a candle symbol from a short Trading 212 ticker** — verify the exact full Trading 212 ticker, ISIN, and currency first. If Trading 212 omits exchange in the account record, resolve the provider symbol through its search/metadata endpoint and prefer a currency-compatible venue; never silently fall back to a guessed non-EUR listing.
+
+- **Do not validate a distributing swap by ticker alone** — assert the resolved candidate's full identity (ticker, ISIN, exchange). A ticker-only swap check passes while a stale exchange still sends candle and order resolution to a non-existent listing, so the next run reproduces the same failure.
 - **Do not report `Candles: None` when account exposure exists** — collect account-source instruments independently of new-order selection and render each result as resolved or unavailable with its reason, because selector output only controls new orders.
 - **Do not call the candle collector with a positional ticker when its interface expects an instruments JSON array** — pass the documented `--instruments` payload containing identity fields, because the positional form bypasses validation and can make every candle result look absent.
 - **Do not label an existing pending order as new merely because the API status is `NEW`** — normalize that status to `PENDING` in the existing-orders report, because `NEW` describes fill state while run provenance comes from the execution result list.
@@ -278,15 +306,86 @@ End the report at the end of the Sources block — do not add any footer, verifi
 - **Treat missing or orphaned exits as repairable state.** On every run, reconcile all open positions against pending SELL orders, cancel sell orders for positions that no longer exist, and place the missing full-position GTC TP/SL pair; this repairs fills that occurred between cron runs without duplicating exits.
 - **Do not replace an integration test with a policy-only test.** Exercise the stdio MCP handshake and one real read-only demo collection before declaring the scripted runner usable; rate limits are expected, so rely on the provider's bounded retry behavior rather than parallel bursts.
 
+- **Mocked-`session.call_tool` pattern for the live pre-flight gate:** when unit-testing `execute_orders` (or any broker write) with a mocked MCP server, the mock's `call_tool` MUST append every tool name it is called with (`search_instrument`, `place_limit_order`, `fetch_order`) to the test's `calls` list. Forgetting `calls.append(name)` yields `calls == []`, and the assertion `calls == ["search_instrument"]` fails even though the pre-flight executed — the mock replaces the wire, not the accounting.
+
+- **Response-list alignment in `execute_orders` tests:** for each order the call sequence is fixed — `search_instrument` (tradable) → `place_limit_order` (up to N non-JSON retries) → `fetch_order` (readback of the placed order). Build the mock's response list in exactly that order, one payload per call. Injected payloads such as `{"id": 77, "status": "PENDING"}` masquerading as a pre-flight make the order "not tradable" and corrupt every later expectation in the same test.
+
+- **Run repository tests with `unittest discover`, not direct execution:** `/opt/hermes/.venv/bin/python -m unittest discover -s <tests_dir>`. Direct function-style execution of individual test methods skips discovery and does not set up the profile's `PYTHONPATH`, so module imports (e.g. `scripts.t212_portfolio_automation`) resolve inconsistently.
+
 ## References
 - `references/order-planning-gate.md` — catalogue cross-reference gate for order planning: match rule, tradable-record definition, rejection reasons, re-check triggers.
 - `references/broker-rejection-flow.md` — order-level broker failure flow (bounded retry boundary, deterministic REJECTED_BY_BROKER rows) and how they carry into the rendered report's Next actions.
 
 ## Retrospective pitfalls (learned from user corrections)
 
-## References
-- `references/order-planning-gate.md` — catalogue cross-reference gate for order planning: match rule, tradable-record definition, rejection reasons, re-check triggers.
-- `references/broker-rejection-flow.md` — order-level broker failure flow (bounded retry boundary, deterministic `REJECTED_BY_BROKER` rows) and how they carry into the rendered report's Next actions.
+- **Verify a test helper's return contract against every call site before declaring a fix.** When a helper's returned shape drifts from the caller's expectation, the failure manifests as a Pyright index-type error (a `Literal[0]`/`Literal[1]` index on a dict cannot be assigned to `str` for `results[0]`) and a `KeyError`/`ValueError` at runtime when the test unpacks. Fix the helper's return value, not the call site, and re-run `unittest discover` to confirm every test passes.
 
-- **Directory permissions block the LLM gateway.** If `hermes chat` fails with `Gateway inaccessible: unsafe_control_permissions`, check the active profile directory mode before retrying the selector. A group-writable profile directory may be rejected by the gateway's permission check. Remove group/other write permission from `$HERMES_HOME` (for example `chmod go-w "$HERMES_HOME"`), verify the resulting mode, and run `hermes doctor` before rerunning the job.
-- **Profile renames require a path audit.** After renaming or moving a profile, search the cron definition, Trading 212 scripts, skill instructions, and `.t212venv/bin` launchers for the old absolute path; repair launchers and make source paths derive from `$HERMES_HOME`, then run `python -m py_compile` plus a read-only MCP handshake before any execution run.
+## Report style for this user (standing rule)
+
+- Direct answers to execution/pipeline questions start with the conclusion, in short bullets, with no preamble, no recap, and no footer text.
+- For recurring cron delivery, the rendered report template is the only message: no preamble, no code fence, no verification footer, no explanatory wrapper.
+- Keep every completion report minimal: account state, orders/positions, verification result, what remains pending.
+
+## Catalogue cross-reference gate (family of ISIN = single instrument)
+
+Catalogue cross-reference is per instrument, against the environment-keyed Trading 212
+instrument catalogue cache (`$HERMES_HOME/cache/trading212/instruments-{demo,live}.json`).
+The authoritative identity is the exact ticker + ISIN pair.
+
+- Two catalogue rows sharing one ISIN but differing in settlement currency or listing
+  venue are **one tradable instrument** (e.g. VGWLd_EQ → 5 rows, IMEUa_EQ → 4 rows). The
+  gate collapses the ISIN family to a single resolved row — exact ticker match first, then
+  EUR settlement, then catalogue order. A row is matched when the candidate's exact
+  ticker+ISIN resolves to one instrument; if several distinct ISINs remain behind one
+  ticker the candidate is genuinely ambiguous and is rejected deterministically at plan
+  stage: `<ticker>: N instrument catalogue records match (ambiguous, rejected)`.
+- Pre-trade lot gate (before any broker call): compute the instrument's minimum tradable
+  lot from its account catalogue record (`minTradeQuantity` / `min_trade_quantity`); if
+  `min_lot` is set and the quantity is below it, record a deterministic
+  `REJECTED_BY_BROKER` row (`reason: below minimum tradable lot`) and continue. An unset
+  minimum is *unknown*, never hard-block; broker rule layer is the fallback (IWLEq_EQ
+  ≈ 0.09900500 shares ≈ €1.00).
+- Limit order without a resolvable candle floor is **not** sent to the broker: it is
+  deferred as `PENDING_FLOOR_MISSING` (`reason: no candle floor data available`) and
+  re-attempted on the next run with re-fetched candles. Report `0.0` quantity = deferred,
+  not placed.
+- Per-order handling: a placement write or its readback exhausting retries records
+  `REJECTED_BY_BROKER` / `ERROR` with ticker, quantity, limit price, and broker response,
+  and the run continues — never aborts. Market stop-loss exits: 2xx placement is the
+execution confirmation; a non-JSON read-back is a platform quirk recorded as
+  `STOP_LOSS_PLACED` (rule in `references/market-order-exit.md`).
+
+## Catalogue gate ambiguity (what match counts mean now)
+
+- Catalogue matching resolves to exactly one instrument by exact ticker + ISIN. An ISIN
+  family with several currency/venue rows is the same instrument and collapses to one row;
+  only several distinct ISINs behind one ticker are ambiguous and rejected at plan stage
+  (`<ticker>: N instrument catalogue records match (ambiguous, rejected)`), and the run
+  carries that N-count line into **Next actions** without contacting the broker. The row
+  is the record of what was blocked and how many records matched; re-plan after the
+owner decides the share class.
+
+## References
+
+- `references/order-planning-gate.md` — catalogue cross-reference gate: family resolution,
+  match rule, rejection reasons, re-check triggers.
+- `references/broker-rejection-flow.md` — order-level broker failure flow (bounded
+  retry boundary, deterministic REJECTED_BY_BROKER rows) **and** PENDING_FLOOR_MISSING
+  deferral, and how they carry into the rendered report's Next actions.
+
+## Report style for this user (standing rule)
+
+- Direct answers to execution/pipeline questions start with the conclusion, in short
+  bullets, with no preamble, no recap, and no footer text.
+- For recurring cron delivery, the rendered report template is the only message: no
+  preamble, no code fence, no verification footer, no explanatory wrapper.
+- Keep every completion report minimal: account state, orders/positions, verification
+  result, what remains pending.
+
+## Retrospective pitfalls (learned from user corrections)
+
+- **Profile renames require a path audit.** After renaming or moving a profile, search
+  the cron definition, Trading 212 scripts, skill instructions, and `.t212venv/bin`
+  launchers for the old absolute path; repair launchers and make source paths derive
+  from `$HERMES_HOME`, then run `python -m py_compile` plus a read-only MCP handshake
+  before any execution run.

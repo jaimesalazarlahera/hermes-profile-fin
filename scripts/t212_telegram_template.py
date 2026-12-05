@@ -7,8 +7,8 @@ The environment label is read from the Hermes config (mcp_servers.trading212.env
 placed ONLY in the title, and never mentioned in the Account section.
 
 The rendered output uses **bold** for section headings (no ### headings,
-no bullet characters, no code fences): the message is exactly the template --
-nothing before the title and nothing after the Sources block.
+no bullet characters, no code fences): the message is exactly the template -- nothing
+before the title and nothing after the last section heading.
 """
 
 import argparse
@@ -89,7 +89,21 @@ def _orders_block(orders, *, pending=False):
                 created = created_at[:16] if len(created_at) > 16 else created_at
                 lines.append(f"{status} {ticker} {side} {quantity} @ €{lp:.2f} (#{order_id} from {created})")
             else:
-                lines.append(f"{status} {ticker} {side} {quantity} @ €{lp:.2f} (#{order_id})")
+                note = order.get("note")
+                reason = order.get("reason") or ""
+                diagnostic = order.get("diagnostic") or ""
+                if note:
+                    lines.append(
+                        f"{status} {ticker} {side} {quantity} @ €{lp:.2f} (#{order_id})"
+                        f" — {note}"
+                    )
+                elif reason:
+                    lines.append(f"{status} {ticker} {side} {quantity} @ €{lp:.2f} (#{order_id})")
+                    lines.append(f"— {reason}")
+                    if diagnostic:
+                        lines.append(f"• raw broker response: {str(diagnostic).replace(chr(10), ' ')[:300]}")
+                else:
+                    lines.append(f"{status} {ticker} {side} {quantity} @ €{lp:.2f} (#{order_id})")
         else:
             lines.append(str(order))
     return "\n".join(lines)
@@ -215,11 +229,6 @@ def render(env, timestamp, balance, free_cash, invested, pnl, positions,
         lines.append("- Warning: the LLM selector timed out after 600 seconds; falling back to empty candidates.")
         lines.append("- This means no new orders could be generated this run. Please re-run a future cycle.")
         lines.append("")
-
-    lines.append("**Sources**")
-    if sources:
-        lines.append(_sources_block(sources))
-    lines.append("")
 
     return "\n".join(lines)
 

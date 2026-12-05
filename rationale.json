@@ -1,0 +1,31 @@
+{
+  "candidates": [
+    {
+      "ticker": "VWCEd_EQ",
+      "isin": "IE00BK5BQT80",
+      "currency": "EUR",
+      "exchange": "IE00BK5BQT80",
+      "price": 165.31,
+      "allocation_pct": 0.55,
+      "rationale": "Vanguard FTSE All-World UCITS ETF (USD) accumulating, EUR-hedged global core via VWCE; NAV EUR 165.31 at 27 Nov 2026, market value EUR 165.31, P/E 19.6x, ROE 19.5%, beta 1.00; broad 3,574-stock diversification at moderate valuation with positive earnings growth 19.7%; short-term unleveraged long."
+    },
+    {
+      "ticker": "VWRLa_EQ",
+      "isin": "IE00BK5BQT80",
+      "currency": "EUR",
+      "exchange": "IE00BK5BQT80",
+      "price": 133.54,
+      "allocation_pct": 0.25,
+      "rationale": "Vanguard FTSE All-World UCITS ETF (USD) distributing version VWRL; EUR share class on Borsa Italiana, NAV US$174.95 with GBP market value £133.54 at 27 Nov 2026, P/E 19.6x; distributing share class suits cash-withdrawal objective; added alongside the accumulating core."
+    },
+    {
+      "ticker": "VWCEc_EQ",
+      "isin": "IE00BK5BQT80",
+      "currency": "EUR",
+      "exchange": "IE00BK5BQT80",
+      "price": 165.31,
+      "allocation_pct": 0.20,
+      "rationale": "Vanguard FTSE All-World UCITS ETF (USD) accumulating, cash-class share VWCE; used to preserve / stage cash tranche within the ECB-currency portfolio; NAV EUR 165.31 at 27 Nov 2026, positive fundamentals, low volatility profile with market value EUR 165.31."
+    }
+  ]
+}

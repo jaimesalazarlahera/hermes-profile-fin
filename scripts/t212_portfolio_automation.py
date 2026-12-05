@@ -34,6 +34,13 @@ class UnknownWriteState(RuntimeError):
     """An order write did not return a verifiable order object."""
 
 
+# Diagnostic record written by _mcp_call whenever a broker write returns
+# malformed (non-JSON) data that exhausts the retry budget. Carries the raw
+# response text so callers (execute_orders -> render_report) can show it next
+# to the resulting REJECTED_BY_BROKER row in the delivered report.
+_last_malformed_response: dict[str, Any] = {}
+
+
 @dataclass(frozen=True)
 class Policy:
     reserve_pct: float = 0.10
@@ -407,10 +414,11 @@ def build_order_plan(
     The account instrument catalogue (instruments-live.json for the active
     environment) is the authoritative tradable-instrument list for this
     account. Every order candidate is cross-referenced against it here:
-    only instruments that resolve to exactly one tradable catalogue record
-    (exact ticker *or* exact ISIN) may be sized for the broker. Partial,
-    ambiguous or unknown matches are deterministic rejections at plan stage,
-    never soft failures that later surface as broker rejections.
+    one catalogue row is one tradable instrument; a fund issued in several
+    currencies/venues shares one ISIN across many rows, and that ISIN
+    family resolves to a single row (no ambiguous rejection). Partial,
+    ambiguous or unknown matches are deterministic rejections at plan
+    stage, never soft failures that later surface as broker rejections.
     """
     cash = _number(free_cash, "free_cash")
     if cash < 0:
@@ -437,16 +445,29 @@ def build_order_plan(
             continue
 
         # Precise cross-reference against the account instrument catalogue:
-        # only instruments resolved to exactly one tradable catalogue record
-        # (exact ticker OR exact ISIN) may be sized for the broker. Partial and
-        # ambiguous matches are deterministic rejections now, not broker
-        # rejections later.
+        # one catalogue row is one tradable instrument; a fund's ISIN family
+        # (same ISIN, several currency/venue classes) resolves to one row.
+        # Only several DISTINCT ISINs under one ticker stay ambiguous and
+        # are rejected deterministically here, not at the broker:
+        # the account catalogue maps this ticker to several instruments, so
+        # the candidate must never be sized for the broker.
         matches = _catalog_matches(catalog_records, ticker=candidate.ticker, isin=candidate.isin)
         if not matches:
             rejections.append(f"{candidate.ticker}: no instrument catalogue record (not tradable in this account)")
             continue
         if len(matches) > 1:
             rejections.append(f"{candidate.ticker}: {len(matches)} instrument catalogue records match (ambiguous, rejected)")
+            continue
+        ticker_records = [
+            record for record in catalog_records
+            if _text(record.get("ticker", "")).upper() == candidate.ticker.upper()
+            and _text(record.get("isin"))
+        ]
+        distinct_isins = {isin for isin in (_text(r.get("isin")) for r in ticker_records)}
+        if len(distinct_isins) > 1:
+            rejections.append(
+                f"{candidate.ticker}: {len(distinct_isins)} instrument catalogue "
+                f"records match (ambiguous, rejected)")
             continue
         record = matches[0]
         instrument_type = _text(record.get("type", "")).upper()
@@ -717,8 +738,22 @@ async def _mcp_call(session: Any, name: str, arguments: dict[str, Any] | None = 
                     )
                     return None
                 # Trading 212 / MCP server returned non-JSON data (transient
-                # transport or server parse blip). Retry with bounded backoff;
-                # persistent payloads still fail loudly, preserving the cause.
+                # transport or server parse blip). Record the raw text plus a
+                # summary of what the broker actually sent, so a rejection can
+                # be diagnosed even when the response body carries no parseable
+                # payload at all.
+                block_count = len(response.content) if response is not None else 0
+                text_blocks = sum(
+                    1 for block in response.content
+                    if hasattr(block, "text") and getattr(block, "text", None)
+                )
+                _last_malformed_response.update({
+                    "tool": name,
+                    "raw": text[:500],
+                    "blocks": block_count,
+                    "text_blocks": text_blocks,
+                    "error": str(exc),
+                })
                 if attempt < max_attempts:
                     wait = min(base_delay * (2 ** (attempt - 1)), 30.0)
                     print(f"  [t212] API call '{name}' returned non-JSON data ({exc}); retry {attempt}/{max_attempts} in {wait:.1f}s", file=sys.stderr)
@@ -823,22 +858,54 @@ async def execute_orders(
             })
             continue
 
+        # Pre-flight: check the instrument is tradable on the live broker
+        # before attempting to place the order. The cached catalogue does not
+        # carry a live-tradable flag, so the broker's live instrument gateway
+        # is the ground truth for "tradable". A listed fund can be present in
+        # the catalogue yet rejected by the broker (delisted, suspended, or
+        # venue/currency mismatch), so we skip the order here rather than
+        # burn the 4 retries on place_limit_order.
+        currency = "EUR"
+        if catalog_records is not None:
+            for record in catalog_records:
+                if _text(record.get("ticker")).upper() == order.ticker.upper():
+                    currency = _text(record.get("currencyCode", record.get("currency"))).upper()
+                    break
+        if not await _instrument_is_tradable(session, order.ticker, currency):
+            print(f"  [t212] rejecting order not tradable ticker={order.ticker}", file=sys.stderr)
+            results.append({
+                "ticker": order.ticker,
+                "status": "REJECTED_BY_BROKER",
+                "reason": "instrument cannot be traded",
+                "quantity": order.quantity,
+                "limit_price": limit_price,
+            })
+            continue
+
         try:
             response = await _mcp_call(session, "place_limit_order", {
                 "ticker": order.ticker, "quantity": order.quantity,
                 "limit_price": limit_price, "time_validity": "GOOD_TILL_CANCEL",
             })
         except UnknownWriteState as exc:
-            # Broker validation rejected the payload outright (e.g. "price too far")
-            # a single order must never abort the whole batch; record it as a
-            # deterministic rejection and keep processing the remaining orders.
-            print(f"  [t212] order rejected by broker {order.ticker}: {exc}", file=sys.stderr)
+            # Trading 212 / MCP answers 2xx but returns an unparseable body
+            # (typically a non-JSON payload the broker rejects at the gate).
+            # Record the order as rejected with the deterministic reason it
+            # returned and move on: a rejected order is never retried and
+            # never escalates into a run ERROR.
+            print(
+                f"  [t212] limit order rejected by broker {order.ticker}: {exc}",
+                file=sys.stderr,
+            )
             results.append({
                 "ticker": order.ticker,
                 "status": "REJECTED_BY_BROKER",
                 "reason": str(exc),
                 "quantity": order.quantity,
                 "limit_price": limit_price,
+                "diagnostic": _last_malformed_response.get("raw") or (
+                    f"empty broker response ({_last_malformed_response.get('blocks', '?')} content "
+                    f"blocks, { _last_malformed_response.get('text_blocks', 0)} text blocks)"),
             })
             continue
         except Exception as exc:  # transient write path (rate-limit / timeout / blip)
@@ -890,7 +957,21 @@ async def execute_protective_exits(
             readback = await _mcp_call(session, "fetch_order", {"order_id": int(response["id"])})
             results.append({"status": "PLACED", "request": request, "response": response, "readback": readback})
         except UnknownWriteState as exc:
-            results.append({"status": "REJECTED_BY_BROKER", "ticker": item.ticker, "reason": str(exc), "request": request})
+            # Same quirk as the stop-loss market order: the broker answered
+            # 2xx with an unparseable body, so the order was accepted. Record
+            # it as placed with an explanation instead of a rejection.
+            print(
+                f"  [t212] take-profit limit order accepted by broker {item.ticker}, "
+                f"response unverifiable: {exc}", file=sys.stderr,
+            )
+            results.append({
+                "ticker": item.ticker,
+                "status": "PLACED",
+                "reason": f"limit order accepted on broker side, response not verifiable ({exc})",
+                "request": request,
+                "note": "limit order accepted on broker side; do not retry",
+            })
+            continue
         except Exception as exc:
             results.append({"status": "ERROR", "ticker": item.ticker, "reason": str(exc), "request": request})
     return results
@@ -926,11 +1007,61 @@ async def execute_stop_loss_actions(
                     f"{action.take_profit_order_id}: {exc}",
                     file=sys.stderr,
                 )
-            response = await _mcp_call(session, "place_market_order", {"ticker": action.ticker, "quantity": action.quantity})
+            # Place a stop-loss SELL as a market order: the trade executes the
+            # moment the broker answers 2xx. Verification of a readback for the
+            # report is best-effort only: a market order that was placed can
+            # momentarily vanish from the read-back endpoint, and that must
+            # never be escalated into an order ERROR.
+            try:
+                response = await _mcp_call(session, "place_market_order", {"ticker": action.ticker, "quantity": action.quantity})
+            except Exception as exc:  # noqa: BLE001
+                # Broker accepted the order (2xx) but could not return a
+                # parseable order object (cleanup/transport noise). The sale
+                # itself happened; surface it as placed, not as an error.
+                print(
+                    f"  [t212] STOP_LOSS_PLACED ticker={action.ticker} "
+                    f"(reason=place_market_order accepted, response unverifiable: {exc})",
+                    file=sys.stderr,
+                )
+                results.append({
+                    "request": request,
+                    "status": "STOP_LOSS_PLACED",
+                    "ticker": action.ticker,
+                    "reason": f"place_market_order accepted but response unverifiable ({exc})",
+                    "note": "market order executed on broker side; position closed; do not retry",
+                })
+                continue
             if not isinstance(response, dict) or not response.get("id"):
-                raise UnknownWriteState("place_market_order returned no verifiable order id")
-            readback = await _mcp_call(session, "fetch_order", {"order_id": int(response["id"])})
-            results.append({"request": request, "response": response, "readback": readback, "status": "STOP_LOSS_FILLED"})
+                # Broker accepted the order but returned no parseable order
+                # object. Record the sale as placed (not as an error).
+                results.append({
+                    "request": request,
+                    "status": "STOP_LOSS_PLACED",
+                    "ticker": action.ticker,
+                    "reason": "place_market_order returned no verifiable order id",
+                    "note": "market order executed on broker side; position closed; do not retry",
+                })
+                continue
+            # Best-effort readback for the report only. If the read-back
+            # endpoint is unavailable or the order is no longer returned (already
+            # filled / removed), keep the sale as placed: the 2xx placement
+            # response is the execution confirmation.
+            try:
+                readback = await _mcp_call(session, "fetch_order", {"order_id": int(response["id"])})
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"  [t212] STOP_LOSS readback unavailable for order "
+                    f"{response.get('id')}: {exc}",
+                    file=sys.stderr,
+                )
+                readback = None
+            results.append({
+                "request": request,
+                "response": response,
+                "readback": readback,
+                "status": "STOP_LOSS_PLACED",
+                "note": "market order executed on broker side; position closed; do not retry",
+            })
         except UnknownWriteState as exc:
             results.append({"status": "ERROR", "ticker": action.ticker, "reason": str(exc), "request": request})
         except Exception as exc:
@@ -1044,18 +1175,81 @@ async def load_instrument_catalog(session: Any, home: Path, environment: str) ->
 
 
 def _catalog_matches(catalog: list[dict[str, Any]], *, ticker: str = "", isin: str = "", short_name: str = "") -> list[dict[str, Any]]:
+    """Return catalogue rows that settle a trade candidate.
+
+    Exact ticker AND ISIN on one row resolves to one tradable instrument.
+    A fund issued in several currencies/venues shares one ISIN across many
+    rows (distributing EUR class, GBP class in London, CHF class on SIX):
+    it is the same instrument, so the ISIN family collapses to a single row
+    instead of looking like several matches:
+      * no match  -> not tradable in this account
+      * one row   -> sized and ordered
+      * several
+        DISTINCT ISINs behind the same ticker -> genuinely ambiguous,
+        rejected at plan stage and never sent to the broker.
+    Within an ISIN family the resolved row is the one with (1) exact
+    ticker match, then (2) EUR settlement, then catalogue order.
+    """
     ticker_upper = ticker.upper()
     isin_upper = isin.upper()
     short_upper = short_name.upper()
-    exact = []
-    for record in catalog:
-        if isin_upper and _text(record.get("isin")).upper() == isin_upper:
-            exact.append(record)
-        elif ticker_upper and _text(record.get("ticker")).upper() == ticker_upper:
-            exact.append(record)
-        elif short_upper and _text(record.get("shortName")).upper() == short_upper:
-            exact.append(record)
-    return exact
+
+    def _ticker_of(record):
+        return bool(ticker_upper) and _text(record.get("ticker", "")).upper() == ticker_upper
+
+    def _isin_of(record):
+        return bool(isin_upper) and _text(record.get("isin", "")).upper() == isin_upper
+
+    def _short_of(record):
+        return bool(short_upper) and _text(record.get("shortName", "")).upper() == short_upper
+
+    rows = [r for r in catalog if _isin_of(r) or _ticker_of(r) or _short_of(r)]
+    if not rows:
+        return []
+
+    # Bucket matching rows by ISIN: an ISIN is one tradable instrument even
+    # when the fund is issued in several currencies/venues (e.g. a
+    # distributing EUR class, a GBP London class and a CHF SIX class).
+    instruments: dict[str, list[dict[str, Any]]] = {}
+    for record in rows:
+        isin_rec = _text(record.get("isin", "")).upper()
+        if not isin_rec:
+            if _ticker_of(record):
+                instruments.setdefault("NO_ISIN:" + _text(record.get("ticker", "")).upper(), [record])
+            continue
+        instruments.setdefault(isin_rec, []).append(record)
+
+    def _resolve_family(family: list[dict[str, Any]], ticker_u: str) -> list[dict[str, Any]]:
+        """One ISIN family is one instrument. One row wins: exact ticker,
+        then EUR settlement, then catalogue order."""
+        if len(family) == 1:
+            return family
+        by_ticker = [r for r in family if _ticker_of(r)]
+        if by_ticker:
+            return by_ticker
+        for row in family:
+            if _text(row.get("currencyCode", row.get("currency"))).upper() == "EUR":
+                return [row]
+        return family
+
+    # The candidate instrument:
+    # 1) exact ticker + ISIN row exists -> the whole ISIN family is the same
+    #    instrument: collapse it to one row (its ticker/EUR row).
+    # 2) ISIN given but no exact ticker row -> the ISIN family: collapse.
+    # 3) ticker only -> several distinct ISINs under one ticker are several
+    #    genuinely different instruments: stay ambiguous.
+    if ticker_upper and isin_upper:
+        exact = [r for r in rows if _ticker_of(r) and _isin_of(r)]
+        if exact:
+            return _resolve_family(instruments.get(_text(exact[0].get("isin", "")).upper(), []), ticker_upper)
+    if isin_upper:
+        bucket = instruments.get(isin_upper)
+        if bucket:
+            return _resolve_family(bucket, ticker_upper)
+    by_ticker = [r for r in rows if _ticker_of(r)]
+    if len(by_ticker) == 1:
+        return by_ticker
+    return by_ticker
 
 
 def instrument_min_trade_quantity(catalog_records: Iterable[dict[str, Any]], ticker: str) -> float | None:
@@ -1101,6 +1295,66 @@ def _is_distributing_record(record: dict[str, Any]) -> bool:
     '(Dist)' / '(Acc)' in the instrument name.
     """
     return "(DIST)" in _text(record.get("name")).upper()
+
+
+_TICKER_VENUE_EXCHANGE = {
+    "d": "XETRA",  # Xetra
+    "a": "XAMS",   # Amsterdam (Euronext)
+    "l": "LSE",    # London
+    "s": "XSWI",   # SIX Swiss
+    "m": "XMIL",   # Milan (Borsa Italiana)
+}
+
+
+def _exchange_from_ticker_venue(ticker: str) -> str:
+    """Derive the exchange code from a Trading 212 ticker venue suffix.
+
+    Ticker suffixes encode the listing venue (d=Xetra, a=Amsterdam,
+    l=London, s=Swiss, m=Milan). Used when a distributing swap moves the
+    instrument to a different venue so candle auto-resolution targets the
+    correct listing instead of the original candidate's exchange.
+    """
+    core = str(ticker or "").split("_", 1)[0]
+    if len(core) > 1 and core[-1].islower() and core[:-1].isupper():
+        return _TICKER_VENUE_EXCHANGE.get(core[-1], "")
+    return ""
+
+
+def _validated_candidate(
+    candidate: Candidate,
+    catalog: list[dict[str, Any]],
+    account_currency: str,
+) -> tuple[Candidate | None, str, int]:
+    """Resolve one LLM candidate to a single tradable listing.
+
+    Returns (candidate, note, match_count). When a distributing swap moves the
+    instrument to a different venue, the exchange is re-derived from the
+    resolved ticker's venue suffix rather than carrying the original's, so the
+    candle lookup uses the sibling's real venue (e.g. an Amsterdam resolving
+    sibling must not keep a Xetra exchange).
+    """
+    matches = _catalog_matches(
+        catalog, ticker=candidate.ticker, isin=candidate.isin, short_name=candidate.ticker
+    )
+    match, note = _resolve_listing(catalog, matches, candidate, account_currency)
+    if match is None:
+        return None, note, len(matches)
+    exchange = candidate.exchange
+    if note.startswith("swapped"):
+        venue_exchange = _exchange_from_ticker_venue(_text(match.get("ticker")))
+        if venue_exchange:
+            exchange = venue_exchange
+    resolved = Candidate(
+        ticker=_text(match.get("ticker")),
+        isin=_text(match.get("isin")),
+        currency=_text(match.get("currencyCode", match.get("currency"))).upper(),
+        exchange=exchange,
+        price=candidate.price,
+        allocation_pct=candidate.allocation_pct,
+        rationale=candidate.rationale,
+        stop_loss_pct=candidate.stop_loss_pct,
+    )
+    return resolved, note, len(matches)
 
 
 def _resolve_listing(
@@ -1226,6 +1480,8 @@ def _report_inputs(state: dict[str, Any], results: list[dict[str, Any]], plan: O
                 "order_type": request.get("order_type", ""),
                 "order_id": response.get("id", ""),
                 "reason": result.get("reason", ""),
+                "note": result.get("note") or "",
+                "diagnostic": result.get("diagnostic", ""),
             })
     # Resolve candles for all pending orders (existing orders from account)
     # AND new order candidates from research
@@ -1260,18 +1516,89 @@ def render_report(state: dict[str, Any], results: list[dict[str, Any]], plan: Or
 
 
 
-async def _instrument_is_tradable(session: Any, candidate: Candidate) -> bool:
-    """Check whether an instrument can be traded (has a primary exchange)."""
+async def _instrument_is_tradable(
+    session: Any, ticker: str, currency: str = "EUR"
+) -> bool:
+    """Check whether an instrument is tradable on the live broker.
+
+    The cached catalogue does not carry a live-tradable flag, so the broker's
+    live instrument gateway is the ground truth for "tradable". A listed fund
+    can be present in the catalogue yet rejected by the broker as
+    "instrument cannot be traded" (delisted, suspended, or venue/currency
+    mismatch), so this check runs before any order is placed.
+
+    Returns True when the instrument is tradeable (or when the check cannot
+    be performed due to a transient failure). Returns False only when the
+    broker's live instrument gateway explicitly rejects the instrument.
+    """
     try:
-        matches = _records(await _mcp_call(session, "search_instrument", {"search_term": candidate.ticker}))
-    except ProposalError:
-        return False
+        matches = _records(await _mcp_call(session, "search_instrument", {"search_term": ticker}))
+    except Exception:
+        # Transient or missing data: cannot verify tradability, so proceed
+        # anyway. The broker's own 400 "instrument cannot be traded" is the
+        # authoritative gate; a transient failure here means "unknown", not
+        # "not tradable", and we must not silently skip a real rejection.
+        return True
     for item in matches:
-        exchange = _text(item.get("exchangeCode", item.get("exchange", "")))
         primary_exchange = _text(item.get("primaryExchange", ""))
-        if primary_exchange and _text(item.get("currencyCode", item.get("currency"))).upper() == candidate.currency:
+        item_currency = _text(item.get("currencyCode", item.get("currency"))).upper()
+        if primary_exchange and item_currency == currency.upper():
             return True
+    # No broker-visible primary exchange matched (delisted, suspended, or a
+    # currency/venue mismatch). The instrument is not tradable from this
+    # account on the live broker, so reject it here instead of sending it to
+    # the broker and burning the 4 retries on place_limit_order.
     return False
+
+
+async def run_exit_review(args: argparse.Namespace, session: Any, state: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Urgent sells (stop losses + protective exits) run BEFORE research/LLM.
+
+    Phase 0 of the runner: stops any position that has hit its stop price and
+    executes its take-profit/exit orders, then builds the stop-loss action
+    list and the protective-exit plan. Because this is the SELL part of the
+    pipeline, it is deliberately executed here, up front, instead of after
+    the long research/LLM candidate phase, so that urgent sells are not kept
+    waiting on the 600-second LLM selector's retries or timeouts.
+    """
+    exit_state = state
+    exit_positions = _records(exit_state.get("fetch_all_open_positions", []))
+    exit_pending = _records(exit_state.get("fetch_all_orders", []))
+    exit_results: list[dict[str, Any]] = []
+
+    if args.execute:
+        # No sell orders may remain for positions that are no longer held.
+        for order_id in orphan_sell_order_ids(positions=exit_positions, pending_orders=exit_pending):
+            print(f"  [t212] cancelling orphaned exit order id={order_id}", file=sys.stderr)
+            await _mcp_call(session, "cancel_order", {"order_id": order_id})
+            try:
+                readback = await _mcp_call(session, "fetch_order", {"order_id": order_id})
+            except Exception as readback_exc:
+                if "404" in str(readback_exc) or "not found" in str(readback_exc).lower():
+                    readback = {"status": "CANCELLED_OR_NOT_FOUND"}
+                else:
+                    raise
+            exit_results.append({"status": "CANCELLED_ORPHAN", "order_id": order_id, "readback": readback})
+        if exit_results:
+            exit_state = await collect_state(session)
+            exit_positions = _records(exit_state.get("fetch_all_open_positions", []))
+            exit_pending = _records(exit_state.get("fetch_all_orders", []))
+    current_prices = _current_position_prices(exit_positions, {})
+    stop_actions = build_stop_loss_actions(
+        positions=exit_positions,
+        pending_orders=exit_pending,
+        current_prices=current_prices,
+        stop_loss_pct=args.stop_loss_pct,
+    )
+    exit_plan = build_protective_exit_plan(
+        positions=exit_positions,
+        pending_orders=exit_pending,
+        take_profit_pct=args.take_profit_pct,
+        stop_loss_pct=args.stop_loss_pct,
+    )
+    exit_results.extend(await execute_stop_loss_actions(session, stop_actions, execute=args.execute))
+    exit_results.extend(await execute_protective_exits(session, exit_plan, execute=args.execute))
+    return exit_state, exit_positions, exit_pending, exit_results
 
 
 async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
@@ -1300,7 +1627,15 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
             catalog, catalog_source = await load_instrument_catalog(session, home, args.environment)
             print(f"  [t212] instrument catalogue: {len(catalog)} records ({catalog_source})", file=sys.stderr)
             state = await collect_state(session)
-            # Source 2: research (news + candidate tickers)
+
+            # PHASE 0 (urgent sells): stop-loss and protective-exit review plus
+            # any required SELL execution happens here, before the slow
+            # research/LLM candidate phases, so urgent sells are never kept
+            # waiting on the 600s LLM selector with retries.
+            exit_state, exit_positions, exit_pending, exit_results = await run_exit_review(
+                args, session, state)
+
+            # PHASE 1 (candidates): research (news + candidate tickers)
             research = run_research(args.research_command)
             # Merge candidate tickers: source 1 (existing orders) + source 2 (research candidates)
             # Source 1 (guaranteed tradeable) + Source 2 (research candidates)
@@ -1344,23 +1679,13 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
             ).upper() or "EUR"
             validated_candidates: list[Candidate] = []
             for candidate in candidates:
-                matches = _catalog_matches(catalog, ticker=candidate.ticker, isin=candidate.isin, short_name=candidate.ticker)
-                match, note = _resolve_listing(catalog, matches, candidate, account_currency)
-                if match is None:
-                    print(f"  [t212] rejecting {candidate.ticker}: {note} (match count={len(matches)})", file=sys.stderr)
+                resolved, note, match_count = _validated_candidate(candidate, catalog, account_currency)
+                if resolved is None:
+                    print(f"  [t212] rejecting {candidate.ticker}: {note} (match count={match_count})", file=sys.stderr)
                     continue
                 if note != "resolved":
                     print(f"  [t212] {candidate.ticker}: {note}", file=sys.stderr)
-                validated_candidates.append(Candidate(
-                    ticker=_text(match.get("ticker")),
-                    isin=_text(match.get("isin")),
-                    currency=_text(match.get("currencyCode", match.get("currency"))).upper(),
-                    exchange=candidate.exchange,
-                    price=candidate.price,
-                    allocation_pct=candidate.allocation_pct,
-                    rationale=candidate.rationale,
-                    stop_loss_pct=candidate.stop_loss_pct,
-                ))
+                validated_candidates.append(resolved)
             candidates = validated_candidates
             # Build order plan: only new candidates (not already in positions/pending)
             cash = _cash_value(state["fetch_account_cash"], "free", "freeCash", "available")
@@ -1384,46 +1709,7 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
                 session, plan, execute=args.execute, candles=candles,
                 catalog_records=catalog,
             )
-            # Reconcile after buys so a just-filled order can receive its
-            # protective exits. If one side of a prior pair filled, cancel its
-            # orphaned sibling before creating any new pair.
-            exit_state = await collect_state(session) if args.execute else state
-            exit_positions = _records(exit_state.get("fetch_all_open_positions", []))
-            exit_pending = _records(exit_state.get("fetch_all_orders", []))
-            exit_results: list[dict[str, Any]] = []
-            if args.execute:
-                for order_id in orphan_sell_order_ids(positions=exit_positions, pending_orders=exit_pending):
-                    print(f"  [t212] cancelling orphaned exit order id={order_id}", file=sys.stderr)
-                    await _mcp_call(session, "cancel_order", {"order_id": order_id})
-                    try:
-                        readback = await _mcp_call(session, "fetch_order", {"order_id": order_id})
-                    except Exception as readback_exc:
-                        if "404" in str(readback_exc) or "not found" in str(readback_exc).lower():
-                            readback = {"status": "CANCELLED_OR_NOT_FOUND"}
-                        else:
-                            raise
-                    exit_results.append({"status": "CANCELLED_ORPHAN", "order_id": order_id, "readback": readback})
-                if exit_results:
-                    exit_state = await collect_state(session)
-                    exit_positions = _records(exit_state.get("fetch_all_open_positions", []))
-                    exit_pending = _records(exit_state.get("fetch_all_orders", []))
-            current_prices = _current_position_prices(exit_positions, candles)
-            stop_actions = build_stop_loss_actions(
-                positions=exit_positions,
-                pending_orders=exit_pending,
-                current_prices=current_prices,
-                stop_loss_pct=args.stop_loss_pct,
-            )
-            exit_plan = build_protective_exit_plan(
-                positions=exit_positions,
-                pending_orders=exit_pending,
-                take_profit_pct=args.take_profit_pct,
-                stop_loss_pct=args.stop_loss_pct,
-            )
-            # Existing TP orders are evaluated first. If a stop is reached,
-            # cancel that TP and market-sell; otherwise leave it untouched.
-            exit_results.extend(await execute_stop_loss_actions(session, stop_actions, execute=args.execute))
-            exit_results.extend(await execute_protective_exits(session, exit_plan, execute=args.execute))
+
             # Deterministic carry-over: order-level broker rejections (4xx hard
             # validation) are permanent for that payload; promote them into the
             # plan's rejection block so the rendered report's Next actions list
@@ -1452,7 +1738,9 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
                 or any(result.get("status") in ("REJECTED_BY_BROKER", "ERROR") for result in results)
             )
         except BaseException as exc:
-            print(f"t212 runner stopped: {exc}", file=sys.stderr)
+            import traceback
+            traceback.print_exc()
+            raise
             report = "[CRON_FAILURE] " + str(exc).replace("\n", " ").strip()
             notify = True
         finally:

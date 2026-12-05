@@ -36,15 +36,21 @@ def call_hermes(prompt: str, model: str | None = None, provider: str | None = No
         command.extend(["--model", model])
     if provider:
         command.extend(["--provider", provider])
-    try:
-        completed = subprocess.run(
-            command,
-            input=prompt, capture_output=True, text=True, env=env, timeout=300, check=True,
-        )
-        return completed.stdout
-    except subprocess.CalledProcessError as exc:
-        # Hermes chat exits non-zero when the model runs out of steps; fall back to raw output.
-        return exc.stdout or exc.stderr or ""
+    for attempt in range(1, 4):
+        try:
+            completed = subprocess.run(
+                command, input=prompt, capture_output=True, text=True, env=env, timeout=600, check=True,
+            )
+            return completed.stdout
+        except subprocess.TimeoutExpired as exc:
+            partial = exc.stdout or exc.stderr or "<no partial selector output>"
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", errors="replace")
+            print(f"  [t212] LLM selector timed out (attempt {attempt}/3)", file=sys.stderr)
+            if attempt < 3:
+                import time
+                time.sleep(5 * attempt)
+    raise TimeoutError("LLM selector timed out after 3 attempts")
 
 
 def main(argv: list[str] | None = None) -> int:

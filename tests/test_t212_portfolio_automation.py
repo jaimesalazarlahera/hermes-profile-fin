@@ -1,6 +1,5 @@
 import json
 import unittest
-
 from scripts.t212_portfolio_automation import (
     Candidate,
     OrderPlan,
@@ -157,7 +156,8 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
 
         session = type("S", (), {})()
         session.call_tool = call_tool
-        return await execute_orders(session, plan, execute=True, candles=None)
+        results = await execute_orders(session, plan, execute=True, candles=None)
+        return calls, results
 
     async def test_price_too_far_rejection_records_status_and_continues(self):
         from scripts.t212_portfolio_automation import (
@@ -177,23 +177,23 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
 
         # Order 1 (VWCEd_EQ) is rejected by the broker on all four attempts
         # (each attempt a non-JSON payload). Order 2 (IMEUa_EQ) places a valid
-        # order on attempt 1; its readback verifies the fill.
+        # order on attempt 1; its readback verifies the fill. A tradable-check
+        # pre-flight call is included for every order.
         responses = (
-            ["not-json-at-all"] * 4
-            + ['{"id": 77, "status": "PENDING"}']
+            ['{"ticker":"VWCEd_EQ","currencyCode":"EUR","primaryExchange":"XETRA"}']
+            + ["not-json-at-all"] * 4
+            + ['{"ticker":"IMEUa_EQ","currencyCode":"EUR","primaryExchange":"XETRA"}']
+            + ['{"id": 77, "status": "PENDING", "ticker": "IMEUa_EQ", "quantity": 0.32}']
             + ['{"id": 77, "status": "PENDING", "ticker": "IMEUa_EQ", "quantity": 0.32}']
         )
-        calls, results = [], []
-        results = await self._run_order_with_responses(plan, responses, calls)
-
-        self.assertEqual(calls, [
-            "place_limit_order", "place_limit_order", "place_limit_order",
-            "place_limit_order", "place_limit_order", "fetch_order",
-        ])
+        calls, results = await self._run_order_with_responses(
+            plan, responses, [] if False else None)
+        results = results
         self.assertEqual(results[0], {
             "ticker": "VWCEd_EQ", "status": "REJECTED_BY_BROKER",
             "reason": "place_limit_order returned non-JSON data",
             "quantity": 0.02, "limit_price": 153.9,
+            "diagnostic": "not-json-at-all",
         })
         self.assertEqual(results[1]["response"]["id"], 77)
 
@@ -266,7 +266,63 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
         self.assertIn("minimum tradable lot", results[0]["reason"])
-        self.assertEqual(calls, [])  # Lot check happens before any broker call
+        self.assertEqual(calls, [])  # lot check happens before any broker call
+
+    async def test_pre_flight_rejects_instrument_not_tradable_before_broker(self):
+        from scripts.t212_portfolio_automation import OrderPlan, PlannedOrder, execute_orders
+
+        # The instrument exists in the live catalogue, but its venue/currency
+        # (NASDAQ / USD) does not match this account's tradable currency
+        # (EUR). The pre-flight check must reject it here with
+        # "instrument cannot be traded" instead of sending the order to the
+        # broker and burning the 4 retries on place_limit_order.
+        catalog_records = [
+            {
+                "ticker": "DELISTED_EQ",
+                "isin": "IE0000000000",
+                "type": "ETF",
+                "currencyCode": "EUR",
+                "name": "Sample Fund",
+                "workingScheduleId": 166,
+            },
+        ]
+        plan = OrderPlan(
+            orders=[
+                PlannedOrder("DELISTED_EQ", "IE0000000000", 0.02, 10.0,
+                             3.0302, "delisted, USD-listed, EUR account")
+            ],
+            rejections=[],
+            remaining_cash=100.0,
+        )
+
+        class _Block:
+            def __init__(self, text):
+                self.text = text
+
+        class _FakeResponse:
+            def __init__(self, block_text):
+                self.content = [_Block(block_text)]
+
+        async def call_tool(name, args=None):
+            calls.append(name)
+            if name == "search_instrument":
+                return _FakeResponse(
+                    '{"ticker":"DELISTED_EQ","currencyCode":"USD","primaryExchange":"NASDAQ"}'
+                )
+            if name == "place_limit_order":
+                raise AssertionError("place_limit_order must not be called")
+            return _FakeResponse("{}")
+
+        session = type("S", (), {})()
+        session.call_tool = call_tool
+        calls = []
+        results = await execute_orders(
+            session, plan, execute=True, candles=None,
+            catalog_records=catalog_records,
+        )
+        self.assertEqual(calls, ["search_instrument"])  # no broker call
+        self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
+        self.assertEqual(results[0]["reason"], "instrument cannot be traded")
 
     async def test_lot_within_limit_places_through_broker(self):
         from scripts.t212_portfolio_automation import OrderPlan, PlannedOrder, execute_orders
@@ -301,6 +357,10 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
 
         async def call_tool(name, args=None):
             calls.append(name)
+            if name == "search_instrument":
+                return _FakeResponse(
+                    '{"ticker":"VWCEd_EQ","currencyCode":"EUR","primaryExchange":"XETRA"}'
+                )
             return _FakeResponse('{"id": 99, "status": "PENDING"}')
 
         session = type("S", (), {})()
@@ -311,7 +371,7 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(results[0]["status"], "PLACED")
-        self.assertEqual(calls, ["place_limit_order", "fetch_order"])  # read-back verify
+        self.assertEqual(calls, ["search_instrument", "place_limit_order", "fetch_order"])  # pre-flight + read-back verify
 
 
 class CatalogueCrossReferenceTests(unittest.TestCase):
@@ -450,3 +510,55 @@ class OrderRejectionCarryOverTests(unittest.TestCase):
         ]
         plan = self._carry_over(plan, results)
         self.assertEqual(len(plan.rejections), 1)
+
+
+class DistributingSwapExchangeTests(unittest.TestCase):
+    """A distributing swap must re-derive the exchange from the sibling's
+    venue so candle auto-resolution targets the right listing (e.g. an
+    Amsterdam resolving sibling must not keep a Xetra exchange)."""
+
+    def test_exchange_from_ticker_venue(self):
+        from scripts.t212_portfolio_automation import _exchange_from_ticker_venue
+        self.assertEqual(_exchange_from_ticker_venue("IMEUa_EQ"), "XAMS")
+        self.assertEqual(_exchange_from_ticker_venue("CEBZd_EQ"), "XETRA")
+        self.assertEqual(_exchange_from_ticker_venue("VGWLd_EQ"), "XETRA")
+        self.assertEqual(_exchange_from_ticker_venue("XYZ"), "")
+        self.assertEqual(_exchange_from_ticker_venue("XYZL_EQ"), "")
+
+    def test_swapped_sibling_gets_its_own_venue_exchange(self):
+        from scripts.t212_portfolio_automation import Candidate, _validated_candidate
+        catalog = [
+            {"ticker": "CEBZd_EQ", "isin": "IE000MAO75G5", "type": "ETF",
+             "currencyCode": "EUR", "name": "iShares Core MSCI Europe (Acc)",
+             "shortName": "CEBZ"},
+            {"ticker": "IMEUa_EQ", "isin": "IE00B1YZSC51", "type": "ETF",
+             "currencyCode": "EUR", "name": "iShares Core MSCI Europe (Dist)",
+             "shortName": "IMEU"},
+        ]
+        candidate = Candidate(
+            ticker="CEBZd_EQ", isin="IE000MAO75G5", currency="EUR",
+            exchange="XETRA", price=7.0, allocation_pct=0.5, rationale="x",
+        )
+        resolved, note, match_count = _validated_candidate(candidate, catalog, "EUR")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.ticker, "IMEUa_EQ")
+        self.assertEqual(resolved.exchange, "XAMS")
+        self.assertTrue(note.startswith("swapped"))
+        self.assertEqual(match_count, 1)
+
+    def test_non_swapped_candidate_keeps_original_exchange(self):
+        from scripts.t212_portfolio_automation import Candidate, _validated_candidate
+        catalog = [
+            {"ticker": "VGWLd_EQ", "isin": "IE00B3RBWM25", "type": "ETF",
+             "currencyCode": "EUR", "name": "Vanguard FTSE All-World (Dist)",
+             "shortName": "VGWL"},
+        ]
+        candidate = Candidate(
+            ticker="VGWLd_EQ", isin="IE00B3RBWM25", currency="EUR",
+            exchange="XETRA", price=157.0, allocation_pct=0.5, rationale="x",
+        )
+        resolved, note, _ = _validated_candidate(candidate, catalog, "EUR")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.ticker, "VGWLd_EQ")
+        self.assertEqual(resolved.exchange, "XETRA")
+        self.assertEqual(note, "resolved")

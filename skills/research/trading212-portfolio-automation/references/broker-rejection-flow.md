@@ -24,26 +24,36 @@ do not hard-block; log the miss and let the broker's rule layer be the
 fallback (e.g. IWLEq_EQ `must trade at least 0.09900500` in the LIVE
 account).
 
-## Retry boundary
+## PENDING_FLOOR_MISSING deferral (new)
 
-- Retry only transient failures: 408/425/429/500/502/503/504, `timed out`/
-  `timeout`, non-JSON transport blips. Bounded: 4 attempts, exponential
-  backoff 2s → 4s → 8s (max 30 s).
-- A permanent 4xx payload/broker-rule validation is never retried: `price
-  too far`, `instrument can not be traded`, unknown ticker, malformed
-  broker response. When retries are exhausted the order is recorded
-  deterministically as `REJECTED_BY_BROKER` (or `ERROR`), preserving
-  `{ticker, status, reason, quantity, limit_price}`, and the run continues
-  with the remaining orders.
+A limit order whose candle floor cannot be resolved is never sent to the broker. When
+`candles[ticker].last_close` is absent, `execute_orders` appends
+`{ticker, status: "PENDING_FLOOR_MISSING", limit_price, reason: "no candle floor data available"}`
+and continues. The order is re-attempted next run with freshly re-fetched candles. The
+rendered report carries the row verbatim (quantity 0.0 = deferred, not placed); the run's
+**Next actions** keeps it on the to-do list. This is a deliberate, non-retryable deferral —
+not an error and not a retryable write failure.
+
+## Place-limit retry contract (new evidence)
+
+`place_limit_order` is a bounded-retry write: 4 attempts, 2s → 4s → 8s (cap 30 s),
+non-JSON transport blips included (the trading212 free tier answers ordinary tool calls
+with `non-JSON data`, e.g. `HTTP/1.1 400 Bad Request` with an empty body). If retries are
+exhausted the order is recorded as `REJECTED_BY_BROKER` (reason = broker response), and a
+4xx payload/broker-rule failure (e.g. `price too far`, `instrument can not be traded`)
+non-retryable; either way the run continues with the remaining orders. A single failed
+placement must never turn the whole execution into a failed run; the run reports, then moves on.
 
 ## Carry-over into the report
 
-- Order-level `REJECTED_BY_BROKER`/`ERROR` result rows are merged into
-  `plan.rejections` (dedup on ticker + reason) by `_carry_over_order_rejections`;
-  the template renders `next_actions = plan.rejections[:5]`, so broker
-  rejections are explained in **Next actions**, not only as muted rows under
-  **Orders this run**.
-- Uniform result shape: result `ticker` falls back to request.ticker;
-  result `reason` falls back to request.arguments limit/target price.
-- Keep every one of these writes verified: a 4xx with no order id is a
-  rejection row — never misreport it as a NEW order or as a run failure.
+- Order-level `REJECTED_BY_BROKER`/`ERROR` result rows are merged into `plan.rejections`
+  (dedup on ticker + reason) by `_carry_over_order_rejections`; the template renders
+  `next_actions = plan.rejections[:5]`, so broker rejections are explained in **Next
+  actions**, not only as muted rows under **Orders this run**.
+- Uniform result shape: result `ticker` falls back to request.ticker; result `reason`
+  falls back to request.arguments limit/target price.
+- Pre-trade lot gate: `min_lot = instrument_min_trade_quantity(catalog_records, order.ticker)`;
+  unset minimum is *unknown*, not zero — never hard-block, log the miss, let the broker rule
+  layer be the fallback (IWLEq_EQ `must trade at least 0.09900500` in the LIVE account).
+- Keep every one of these writes verified: a 4xx with no order id is a rejection row — never
+  misreport it as a NEW order or as a run failure.
