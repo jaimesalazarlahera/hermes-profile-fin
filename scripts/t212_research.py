@@ -160,6 +160,25 @@ async def extract(urls: list[str]) -> list[dict[str, Any]]:
     return [results[url] for url in urls]
 
 
+async def extract_with_fallback(
+    urls: list[str],
+) -> list[dict[str, Any]]:
+    """Extract the top batch; if nothing usable, try the next-ranked candidates.
+
+    Some sources deterministically return an interstitial/proxy page (e.g.
+    Trustnet's factsheet endpoint serves a raw HTTP CONNECT response that the
+    junk filter rejects), and a transient batch-wide outage can blank every
+    target in the first batch. Rather than reporting "no usable content" and
+    losing the whole run, fall back to the next-ranked candidates.
+    """
+    extracted = await extract(urls[:3])
+    if any(_usable_content(str(r.get("content") or "")) for r in extracted):
+        return extracted
+    if len(urls) <= 3:
+        return extracted
+    return extracted + await extract(urls[3:6])
+
+
 async def main() -> int:
     results = []
     for query in QUERIES:
@@ -183,7 +202,7 @@ async def main() -> int:
 
     usable = sorted(usable, key=_rank)
     urls = [str(item["url"]) for item in usable[:6] if item.get("url")]
-    extracted = await extract(urls)
+    extracted = await extract_with_fallback(urls)
     usable_search = [r for r in raw_search_results if _usable_search_result(r)]
     valid_extracted = [
         {"url": item.get("url", ""), "content": str(item.get("content", ""))[:3500]}

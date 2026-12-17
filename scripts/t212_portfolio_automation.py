@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import asyncio
@@ -600,7 +601,12 @@ def run_research(command: str) -> Any:
         raise ProposalError("research command did not emit JSON") from exc
 
 
-def build_llm_prompt(state: dict[str, Any], research: Any, existing_tickers: set[str]) -> str:
+def build_llm_prompt(
+    state: dict[str, Any],
+    research: Any,
+    existing_tickers: set[str],
+    non_tradable_tickers: set[str] | None = None,
+) -> str:
     contract = {
         "candidates": [{
             "ticker": "exact Trading 212 ticker",
@@ -625,12 +631,14 @@ def build_llm_prompt(state: dict[str, Any], research: Any, existing_tickers: set
     if len(existing_sorted) > 40:
         existing_sorted = existing_sorted[:40]
     existing_str = json.dumps(existing_sorted, separators=(',', ':'))
+    banned_str = json.dumps(sorted(non_tradable_tickers or set()), separators=(',', ':'))
     return (
         "You are a constrained JSON selector. Do not call tools, browse, research, or explain your work. "
         "Choose which tickers to trade from the following two sources:\n"
         "  SOURCE 1 (guaranteed tradeable): open positions and pending orders in your Trading 212 account.\n"
         "  SOURCE 2 (research candidates): new tickers from web_search + news/trends analysis.\n"
         "Only select tickers that appear in the SOURCES below. Do not invent tickers or use symbols from memory. "
+        "Never select a ticker in the NON-TRADABLE BLOCKLIST below. "
         "Select listed stocks and ETFs suitable for short-term, unleveraged trades; do not choose CFDs, leverage, inverse products, shorts, or options. "
         "For ETFs prefer distributing share classes (the account objective is withdrawing cash); use exact full Trading 212 tickers and ISINs, never bare symbols. "
         "Use current catalysts, liquidity, volatility, and technical context from the supplied research. "
@@ -638,7 +646,8 @@ def build_llm_prompt(state: dict[str, Any], research: Any, existing_tickers: set
         "Return JSON only, with exactly this schema; allocation_pct is a fraction of the first staged tranche. Constraints: price MUST be a number > 0; allocation_pct MUST be a number > 0; only select tickers from SOURCE 1 or SOURCE 2; if you cannot produce a candidate, return {'candidates': []}."
         f"SCHEMA={json.dumps(contract, separators=(',', ':'))}\n"
         f"SOURCE 1 (existing positions + pending orders in your Trading 212 account):\n{existing_str}\n"
-        f"SOURCE 2 (research candidates):\n{research}"
+        f"SOURCE 2 (research candidates):\n{research}\n"
+        f"NON-TRADABLE BLOCKLIST (do not select):\n{banned_str}"
 
     )
 
@@ -754,6 +763,11 @@ async def _mcp_call(session: Any, name: str, arguments: dict[str, Any] | None = 
                     "text_blocks": text_blocks,
                     "error": str(exc),
                 })
+                if _is_non_tradable_error(text):
+                    # The broker's non-tradable response is a permanent
+                    # instrument-level rejection, not a transient transport
+                    # problem. Do not submit the same order three more times.
+                    raise UnknownWriteState(f"{name} returned non-tradable response") from exc
                 if attempt < max_attempts:
                     wait = min(base_delay * (2 ** (attempt - 1)), 30.0)
                     print(f"  [t212] API call '{name}' returned non-JSON data ({exc}); retry {attempt}/{max_attempts} in {wait:.1f}s", file=sys.stderr)
@@ -812,8 +826,32 @@ async def execute_orders(
     execute: bool,
     candles: dict[str, Any] | None = None,
     catalog_records: Iterable[dict[str, Any]] | None = None,
+    non_tradable_tickers: set[str] | None = None,
+    non_tradable_path: Path | None = None,
+    non_tradable_environment: str = "unknown",
+    free_cash: float | None = None,
+    refresh_cash: bool = False,
+    learned_min_lots: dict[str, float] | None = None,
+    min_lots_path: Path | None = None,
+    min_lots_environment: str = "unknown",
+    min_order_value: float = 1.0,
 ) -> list[dict[str, Any]]:
     results = []
+    learned = learned_min_lots if learned_min_lots is not None else {}
+    # Pre-trade affordability guard: never send an order the account cannot
+    # fund, so a sizing/execution cash mismatch (stale run-start cash, a
+    # pending fill, etc.) cannot surface as a broker insufficient-funds
+    # rejection. When refresh_cash is set, re-read free cash immediately
+    # before the buy loop for the most current figure.
+    guard_cash = free_cash
+    if execute and refresh_cash:
+        try:
+            fresh = await _mcp_call(session, "fetch_account_cash", {})
+            value = _cash_value(fresh, "free", "freeCash", "available")
+            if value > 0:
+                guard_cash = value
+        except Exception:
+            pass  # keep free_cash as the guard; a read failure must not block trading
     for order in plan.orders:
         if not execute:
             results.append({"ticker": order.ticker, "status": "DRY_RUN", "quantity": order.quantity})
@@ -823,6 +861,7 @@ async def execute_orders(
         # available, use the latest close as the limit price when the estimate
         # is off by more than ~5% so orders are placed at a valid price.
         limit_price = order.limit_price
+        sent_quantity = order.quantity
         if candles:
             item = candles.get(order.ticker) or {}
             indicators = (item.get("candles") or {})
@@ -839,52 +878,60 @@ async def execute_orders(
                 continue
             if order.limit_price > 0 and abs(order.limit_price - last_close) / last_close > 0.05:
                 limit_price = last_close
-        print(f"  [t212] placing order ticker={order.ticker} qty={order.quantity} limit_price={limit_price}", file=sys.stderr)
-        # Pre-trade lot check: compute the instrument's minimum tradable lot
-        # from the LIVE account instrument reference the pipeline already
-        # loaded, and refuse to place an order below that lot. Deterministic
-        # rejection, no broker call, no wasted capital.
-        min_lot = None
-        if catalog_records is not None:
-            min_lot = instrument_min_trade_quantity(catalog_records, order.ticker)
-        if min_lot is not None and order.quantity < min_lot:
-            print(f"  [t212] rejecting order below minimum tradable lot ticker={order.ticker} qty={order.quantity} min_lot={min_lot}", file=sys.stderr)
+                # Preserve the plan's intended order value when the price is
+                # refreshed to the latest close: recompute the quantity from
+                # the plan notional so a stale plan price cannot leave the order
+                # sub-minimum at the fresh price. Never shrink below plan qty.
+                if order.notional > 0:
+                    sent_quantity = max(order.quantity, round(order.notional / limit_price, 2))
+        # Pre-trade lot check: resolve the instrument's minimum tradable lot
+        # (broker-learned value first, then the live catalogue) and refuse to
+        # place an order below that lot. Deterministic rejection, no broker
+        # call, no wasted capital.
+        min_lot = resolve_min_trade_quantity(order.ticker, order.isin, catalog_records, learned)
+        if min_lot is not None and sent_quantity < min_lot:
+            print(f"  [t212] rejecting order below minimum tradable lot ticker={order.ticker} qty={sent_quantity} min_lot={min_lot}", file=sys.stderr)
             results.append({
                 "ticker": order.ticker,
                 "status": "REJECTED_BY_BROKER",
                 "reason": f"below minimum tradable lot ({min_lot} shares)",
-                "quantity": order.quantity,
+                "quantity": sent_quantity,
                 "limit_price": limit_price,
             })
             continue
-
-        # Pre-flight: check the instrument is tradable on the live broker
-        # before attempting to place the order. The cached catalogue does not
-        # carry a live-tradable flag, so the broker's live instrument gateway
-        # is the ground truth for "tradable". A listed fund can be present in
-        # the catalogue yet rejected by the broker (delisted, suspended, or
-        # venue/currency mismatch), so we skip the order here rather than
-        # burn the 4 retries on place_limit_order.
-        currency = "EUR"
-        if catalog_records is not None:
-            for record in catalog_records:
-                if _text(record.get("ticker")).upper() == order.ticker.upper():
-                    currency = _text(record.get("currencyCode", record.get("currency"))).upper()
-                    break
-        if not await _instrument_is_tradable(session, order.ticker, currency):
-            print(f"  [t212] rejecting order not tradable ticker={order.ticker}", file=sys.stderr)
+        # Minimum order value: never send below the policy floor at the price
+        # actually about to be sent (which may have been refreshed to the latest
+        # close). Bump the quantity up so the notional meets the floor.
+        if limit_price > 0:
+            min_qty_value = math.ceil(min_order_value / limit_price * 100) / 100
+            if sent_quantity < min_qty_value:
+                sent_quantity = min_qty_value
+        print(f"  [t212] placing order ticker={order.ticker} qty={sent_quantity} limit_price={limit_price}", file=sys.stderr)
+        # Affordability guard: never send an order the account cannot fund.
+        # Use quantity x the limit price actually about to be sent (which may
+        # be adjusted to the latest close), so a sizing/execution cash
+        # mismatch cannot surface as a broker insufficient-funds rejection.
+        effective_notional = sent_quantity * limit_price
+        if guard_cash is not None and effective_notional > guard_cash + 1e-6:
+            print(
+                f"  [t212] skipping unaffordable order ticker={order.ticker} "
+                f"qty={sent_quantity} notional={effective_notional:.2f} "
+                f"free_cash={guard_cash:.2f}",
+                file=sys.stderr,
+            )
             results.append({
                 "ticker": order.ticker,
                 "status": "REJECTED_BY_BROKER",
-                "reason": "instrument cannot be traded",
-                "quantity": order.quantity,
+                "reason": f"insufficient free cash (notional {effective_notional:.2f} > free cash {guard_cash:.2f})",
+                "quantity": sent_quantity,
                 "limit_price": limit_price,
             })
             continue
 
         try:
+            _last_malformed_response.clear()
             response = await _mcp_call(session, "place_limit_order", {
-                "ticker": order.ticker, "quantity": order.quantity,
+                "ticker": order.ticker, "quantity": sent_quantity,
                 "limit_price": limit_price, "time_validity": "GOOD_TILL_CANCEL",
             })
         except UnknownWriteState as exc:
@@ -897,19 +944,46 @@ async def execute_orders(
                 f"  [t212] limit order rejected by broker {order.ticker}: {exc}",
                 file=sys.stderr,
             )
+            diagnostic = _last_malformed_response.get("raw") or (
+                f"empty broker response ({_last_malformed_response.get('blocks', '?')} content "
+                f"blocks, { _last_malformed_response.get('text_blocks', 0)} text blocks)")
+            if _is_non_tradable_error(diagnostic) or _is_non_tradable_error(exc):
+                if non_tradable_tickers is not None:
+                    non_tradable_tickers.add(order.ticker.upper())
+                    if non_tradable_path is not None:
+                        _write_non_tradable(non_tradable_path, non_tradable_tickers, non_tradable_environment)
+                reason = "instrument cannot be traded"
+            else:
+                reason = str(exc)
+            learned_min = _extract_min_quantity_error(diagnostic)
+            if learned_min is not None:
+                _learn_min_lot(learned, order.isin, order.ticker, learned_min, min_lots_path, min_lots_environment)
+                print(f"  [t212] learned minimum tradable lot for {order.isin or order.ticker} = {learned_min}", file=sys.stderr)
             results.append({
                 "ticker": order.ticker,
                 "status": "REJECTED_BY_BROKER",
-                "reason": str(exc),
-                "quantity": order.quantity,
+                "reason": reason,
+                "quantity": sent_quantity,
                 "limit_price": limit_price,
-                "diagnostic": _last_malformed_response.get("raw") or (
-                    f"empty broker response ({_last_malformed_response.get('blocks', '?')} content "
-                    f"blocks, { _last_malformed_response.get('text_blocks', 0)} text blocks)"),
+                "diagnostic": diagnostic,
             })
             continue
         except Exception as exc:  # transient write path (rate-limit / timeout / blip)
             print(f"  [t212] write failed {order.ticker}: {exc}", file=sys.stderr)
+            if _is_non_tradable_error(exc):
+                if non_tradable_tickers is not None:
+                    non_tradable_tickers.add(order.ticker.upper())
+                    if non_tradable_path is not None:
+                        _write_non_tradable(non_tradable_path, non_tradable_tickers, non_tradable_environment)
+                results.append({
+                    "ticker": order.ticker,
+                    "status": "REJECTED_BY_BROKER",
+                    "reason": "instrument cannot be traded",
+                    "quantity": sent_quantity,
+                    "limit_price": limit_price,
+                    "diagnostic": str(exc),
+                })
+                continue
             results.append({"ticker": order.ticker, "status": "ERROR", "reason": str(exc)})
             continue
         # Read back the order to verify it was placed
@@ -920,7 +994,7 @@ async def execute_orders(
             # run going; a single unverifiable fill must not abort the batch.
             print(f"  [t212] readback failed {order.ticker}: {exc}", file=sys.stderr)
             readback = None
-        results.append({"status": "PLACED", "request": asdict(order), "response": response, "readback": readback})
+        results.append({"status": "PLACED", "request": {**asdict(order), "quantity": sent_quantity, "limit_price": limit_price}, "response": response, "readback": readback})
     return results
 
 
@@ -1144,6 +1218,93 @@ def _write_catalog_cache(path: Path, records: list[dict[str, Any]], fetched_at: 
     temporary.replace(path)
 
 
+def _non_tradable_path(home: Path, environment: str) -> Path:
+    return home / "cache" / "trading212" / f"non-tradable-{environment}.json"
+
+
+def _read_non_tradable(path: Path) -> set[str]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        tickers = payload.get("tickers", [])
+        if isinstance(tickers, list):
+            return {_text(ticker).upper() for ticker in tickers if _text(ticker)}
+    except (OSError, TypeError, ValueError):
+        pass
+    return set()
+
+
+def _write_non_tradable(path: Path, tickers: Iterable[str], environment: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = sorted({_text(ticker).upper() for ticker in tickers if _text(ticker)})
+    payload = {
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "environment": environment,
+        "count": len(normalized),
+        "tickers": normalized,
+    }
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _clear_non_tradable(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _min_lots_path(home: Path, environment: str) -> Path:
+    safe_environment = "live" if environment.lower() == "live" else "demo"
+    return home / "cache" / "trading212" / f"min-lots-{safe_environment}.json"
+
+
+def _read_min_lots(path: Path | None) -> dict[str, float]:
+    """ISIN/ticker -> minimum tradable lot learned from broker rejections."""
+    if path is None:
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return {}
+    mins = payload.get("mins") if isinstance(payload, dict) else None
+    if not isinstance(mins, dict):
+        return {}
+    resolved: dict[str, float] = {}
+    for key, value in mins.items():
+        try:
+            resolved[_text(key).upper()] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return resolved
+
+
+def _write_min_lots(path: Path | None, mins: dict[str, float], environment: str) -> None:
+    if path is None:
+        return
+    payload = {
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "environment": environment,
+        "count": len(mins),
+        "mins": {key: value for key, value in sorted(mins.items())},
+    }
+    temporary = path.with_suffix(".tmp")
+    temporary.parent.mkdir(parents=True, exist_ok=True)
+    temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _is_non_tradable_error(error: Any) -> bool:
+    text = _text(error).lower().replace("can not", "cannot")
+    return any(token in text for token in (
+        "instrument cannot be traded",
+        "cannot be traded",
+        "non-tradable",
+        "not tradable",
+        "not tradeable",
+    ))
+
+
 async def load_instrument_catalog(session: Any, home: Path, environment: str) -> tuple[list[dict[str, Any]], str]:
     """Load a cached catalogue with the per-instrument minimum tradable lot
     (minTradeQuantity), refreshing it at most once a week (re-download when
@@ -1274,6 +1435,61 @@ def instrument_min_trade_quantity(catalog_records: Iterable[dict[str, Any]], tic
                     except (TypeError, ValueError):
                         return None
     return None
+
+
+def resolve_min_trade_quantity(
+    ticker: str,
+    isin: str | None,
+    catalog_records: Iterable[dict[str, Any]] | None,
+    learned_min_lots: dict[str, float] | None,
+) -> float | None:
+    """Minimum tradable lot for *ticker*: broker-learned value first, then the
+    instrument catalogue. Returns None when the lot is unknown; callers must
+    not treat "unknown" as "no minimum" for the broker-fallback reason — see
+    broker-rejection-flow.md (unknown is not zero; the broker rule layer is
+    the fallback)."""
+    if learned_min_lots:
+        if isin:
+            learned = learned_min_lots.get(_text(isin).upper())
+            if learned:
+                return learned
+        learned = learned_min_lots.get(_text(ticker).upper())
+        if learned:
+            return learned
+    if not catalog_records:
+        return None
+    return instrument_min_trade_quantity(catalog_records, ticker)
+
+
+def _extract_min_quantity_error(text: Any) -> float | None:
+    """Parse "must trade at least <qty>" out of a broker min-quantity error."""
+    match = re.search(r"must trade at least\s*([0-9]*\.?[0-9]+)", _text(text))
+    if not match:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
+
+
+def _learn_min_lot(
+    learned: dict[str, float],
+    isin: str | None,
+    ticker: str,
+    value: float | None,
+    path: Path | None,
+    environment: str,
+) -> bool:
+    """Record a broker-enforced minimum lot so the pre-trade gate catches it
+    next time (and for the rest of this run). Persists when a path is given."""
+    if not value or value <= 0:
+        return False
+    if isin:
+        learned[_text(isin).upper()] = float(value)
+    else:
+        learned[_text(ticker).upper()] = float(value)
+    _write_min_lots(path, learned, environment)
+    return True
 
 
 def instrument_is_tradable(catalog_records: Iterable[dict[str, Any]], ticker: str) -> bool:
@@ -1516,41 +1732,6 @@ def render_report(state: dict[str, Any], results: list[dict[str, Any]], plan: Or
 
 
 
-async def _instrument_is_tradable(
-    session: Any, ticker: str, currency: str = "EUR"
-) -> bool:
-    """Check whether an instrument is tradable on the live broker.
-
-    The cached catalogue does not carry a live-tradable flag, so the broker's
-    live instrument gateway is the ground truth for "tradable". A listed fund
-    can be present in the catalogue yet rejected by the broker as
-    "instrument cannot be traded" (delisted, suspended, or venue/currency
-    mismatch), so this check runs before any order is placed.
-
-    Returns True when the instrument is tradeable (or when the check cannot
-    be performed due to a transient failure). Returns False only when the
-    broker's live instrument gateway explicitly rejects the instrument.
-    """
-    try:
-        matches = _records(await _mcp_call(session, "search_instrument", {"search_term": ticker}))
-    except Exception:
-        # Transient or missing data: cannot verify tradability, so proceed
-        # anyway. The broker's own 400 "instrument cannot be traded" is the
-        # authoritative gate; a transient failure here means "unknown", not
-        # "not tradable", and we must not silently skip a real rejection.
-        return True
-    for item in matches:
-        primary_exchange = _text(item.get("primaryExchange", ""))
-        item_currency = _text(item.get("currencyCode", item.get("currency"))).upper()
-        if primary_exchange and item_currency == currency.upper():
-            return True
-    # No broker-visible primary exchange matched (delisted, suspended, or a
-    # currency/venue mismatch). The instrument is not tradable from this
-    # account on the live broker, so reject it here instead of sending it to
-    # the broker and burning the 4 retries on place_limit_order.
-    return False
-
-
 async def run_exit_review(args: argparse.Namespace, session: Any, state: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Urgent sells (stop losses + protective exits) run BEFORE research/LLM.
 
@@ -1626,6 +1807,20 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
             # only as a rate-limit fallback.
             catalog, catalog_source = await load_instrument_catalog(session, home, args.environment)
             print(f"  [t212] instrument catalogue: {len(catalog)} records ({catalog_source})", file=sys.stderr)
+            non_tradable_path = _non_tradable_path(home, args.environment)
+            if getattr(args, "clear_non_tradable", False):
+                _clear_non_tradable(non_tradable_path)
+                print("  [t212] cleared non-tradable instrument blocklist", file=sys.stderr)
+            non_tradable_tickers = _read_non_tradable(non_tradable_path)
+            min_lots_path = _min_lots_path(home, args.environment)
+            learned_min_lots = _read_min_lots(min_lots_path)
+            if learned_min_lots:
+                print(f"  [t212] learned minimum lots: {len(learned_min_lots)} instrument(s)", file=sys.stderr)
+            if non_tradable_tickers:
+                print(
+                    f"  [t212] non-tradable instrument blocklist: {len(non_tradable_tickers)} ticker(s)",
+                    file=sys.stderr,
+                )
             state = await collect_state(session)
 
             # PHASE 0 (urgent sells): stop-loss and protective-exit review plus
@@ -1658,7 +1853,7 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
                     existing_tickers.add(t)
             # Merge candidates from LLM with existing positions
             # All candidates from both sources
-            prompt = build_llm_prompt(state, research, existing_tickers)
+            prompt = build_llm_prompt(state, research, existing_tickers, non_tradable_tickers)
             llm_timed_out = False
             llm_judgment = "Success"
             try:
@@ -1687,18 +1882,32 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
                     print(f"  [t212] {candidate.ticker}: {note}", file=sys.stderr)
                 validated_candidates.append(resolved)
             candidates = validated_candidates
+            candidates = [
+                candidate for candidate in candidates
+                if candidate.ticker.upper() not in non_tradable_tickers
+            ]
             # Build order plan: only new candidates (not already in positions/pending)
             cash = _cash_value(state["fetch_account_cash"], "free", "freeCash", "available")
+            # Re-read free cash right before sizing so the order is sized on
+            # current available cash rather than a possibly stale run-start
+            # figure that may exceed what is free when the order is placed.
+            try:
+                fresh_cash = _cash_value(await _mcp_call(session, "fetch_account_cash", {}), "free", "freeCash", "available")
+                if fresh_cash > 0:
+                    cash = fresh_cash
+            except Exception:
+                pass  # keep the collected cash as a fallback
             positions = _records(state["fetch_all_open_positions"])
             pending_orders = _records(state["fetch_all_orders"])
             existing_tickers_set = set(_text(p.get("ticker")) for p in positions + pending_orders)
             new_candidates = [c for c in candidates if _text(c.ticker) not in existing_tickers_set]
+            policy = Policy()
             plan = build_order_plan(
                 free_cash=cash,
                 positions=positions,
                 pending_orders=pending_orders,
                 candidates=new_candidates,
-                policy=Policy(),
+                policy=policy,
                 catalog=catalog,
             )
             # Resolve candles for both required sources on every run:
@@ -1708,6 +1917,15 @@ async def run_pipeline(args: argparse.Namespace) -> tuple[str, bool]:
             buy_results = await execute_orders(
                 session, plan, execute=args.execute, candles=candles,
                 catalog_records=catalog,
+                non_tradable_tickers=non_tradable_tickers,
+                non_tradable_path=non_tradable_path,
+                non_tradable_environment=args.environment,
+                free_cash=cash,
+                refresh_cash=True,
+                learned_min_lots=learned_min_lots,
+                min_lots_path=min_lots_path,
+                min_lots_environment=args.environment,
+                min_order_value=policy.min_order_value,
             )
 
             # Deterministic carry-over: order-level broker rejections (4xx hard
@@ -1759,6 +1977,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deliver-command", help="optional command that reads the rendered report on stdin")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--allow-live", action="store_true")
+    parser.add_argument(
+        "--clear-non-tradable",
+        action="store_true",
+        help="clear the environment-specific broker non-tradable instrument blocklist before research",
+    )
     parser.add_argument("--environment", default=configured_environment())
     parser.add_argument("--take-profit-pct", type=float, default=configured_take_profit_pct(), help="fraction above average fill for the take-profit limit")
     parser.add_argument("--stop-loss-pct", type=float, default=configured_stop_loss_pct(), help="fraction below average fill for the protective stop")

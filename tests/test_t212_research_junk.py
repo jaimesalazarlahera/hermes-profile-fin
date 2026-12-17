@@ -75,5 +75,60 @@ class ResearchQualityTests(unittest.TestCase):
         self.assertEqual(result[1]["content"], "real content")
 
 
+
+
+class ResearchFallbackTests(unittest.TestCase):
+    """When the top extraction batch is all junk/interstitial, fall back to the
+    next-ranked candidates instead of reporting 'no usable content'."""
+
+    def _run_fallback(self, first_content, urls, real_content):
+        calls = []
+
+        async def fake_web_extract(urls_arg, char_limit=None):
+            calls.append(list(urls_arg))
+            content = first_content if len(calls) == 1 else real_content
+            return json.dumps({"results": [
+                {"url": u, "content": content, "error": ""} for u in urls_arg
+            ]})
+
+        async def no_wait(_seconds):
+            return None
+
+        original_tool, original_sleep = module.web_extract_tool, module.asyncio.sleep
+        module.web_extract_tool = fake_web_extract
+        module.asyncio.sleep = no_wait
+        try:
+            return asyncio.run(module.extract_with_fallback(urls)), calls
+        finally:
+            module.web_extract_tool, module.asyncio.sleep = original_tool, original_sleep
+
+    def test_falls_back_when_first_batch_is_junk(self):
+        result, calls = self._run_fallback(
+            "Connecting: 1.2.3.4\nForwarded: x",
+            ["u1", "u2", "u3", "u4", "u5", "u6"],
+            "real fund factsheet content " * 40,
+        )
+        self.assertEqual(calls, [["u1", "u2", "u3"], ["u4", "u5", "u6"]])
+        self.assertEqual(len(result), 6)
+        self.assertTrue(all(len(r["content"]) > 200 for r in result[3:]))
+
+    def test_no_fallback_when_first_batch_has_usable(self):
+        result, calls = self._run_fallback(
+            "real readable content " * 40,
+            ["u1", "u2", "u3", "u4"],
+            "real readable content " * 40,
+        )
+        self.assertEqual(calls, [["u1", "u2", "u3"]])
+        self.assertEqual(len(result), 3)
+
+    def test_no_fallback_when_fewer_than_four_candidates(self):
+        result, calls = self._run_fallback(
+            "Connecting: 1.2.3.4", ["u1", "u2", "u3"], "real content " * 40,
+        )
+        self.assertEqual(calls, [["u1", "u2", "u3"]])
+        self.assertEqual(len(result), 3)
+        self.assertTrue(all(r["content"] == "" for r in result))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

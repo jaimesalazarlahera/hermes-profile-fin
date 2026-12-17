@@ -74,6 +74,8 @@ if environment().lower() == "live":
         print("Refusing live execution: set T212_ALLOW_LIVE=1 explicitly.", file=sys.stderr)
         sys.exit(2)
     cmd.append("--allow-live")
+if os.environ.get("T212_CLEAR_NON_TRADABLE") == "1":
+    cmd.append("--clear-non-tradable")
 
 # Build the output log file path under the profile-owned scratch directory.
 log_dir = Path(os.environ.get("HERMES_HOME", "/opt/data")) / "cache" / "scratch"

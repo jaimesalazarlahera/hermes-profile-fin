@@ -31,6 +31,8 @@ whose **extracted content is under 200 characters** as low signal and drop it.
 | Junk / interstitial page | Drop. Never re-scrape |
 | Permanent 4xx (401/403/404) or empty content | Drop; record in `extraction` status |
 
+Whole-batch fallback (distinct from per-URL retry): dropping a junk URL is not the same as giving up. If the first extraction batch yields **zero** usable items, extract the next-ranked candidates (the next 3) and use those — do not re-scrape the same URLs and do not fail the run. Only when no candidate remains does the status become `no usable content (...)`. This is what handles a source that deterministically returns a proxy/CONNECT page (e.g. Trustnet factsheets serve `Connecting: <ip>` / `Forwarded: <ip>` on every attempt): the artifact is non-retryable, so the remedy is the next candidate, not a retry.
+
 ## 3. Status wording (determinism)
 
 - Success: `succeeded`
@@ -46,7 +48,7 @@ Rank extraction targets: structured, readable sources rank first:
 `factsheet`, `snapshotresearch`, `tipranks`, `stocktrademastery`,
 `lightyear`, `perplexity`, `ishares`, `nl.vanguard`, `vnif`, `knight`.
 Then take the top **6** URLs (non-junk, URL-unique). Fire them in one
-extraction batch; fall back silently when a batch returns fewer usable items.
+extraction batch; fall back to the next-ranked candidates when the first batch yields no usable item (never report `no usable content` while a candidate remains — this keeps one bad or deterministically-junk source from zeroing out the run).
 
 ## 5. Verification recipe (per run)
 
@@ -66,3 +68,7 @@ d = json.load(open('/tmp/r4.json'))
 print('usable items:', [(e.get('url','?')[:35], len(e.get('content',''))) for e in d['extracted']])
 PY
 ```
+
+## 6. Testing the gate (mock the tool, not the wrapper)
+
+When unit-testing the extraction/fallback path, patch `web_extract_tool` (the JSON-returning tool) and drive the real `extract()`/`extract_with_fallback()`. Do not stub the wrapper with a JSON string: `extract()`'s boundary is a list of result dicts (each with `content`/`error`), and a string stub breaks the fallback's `r.get('content')` with `'str' object has no attribute 'get'`. Patch at the seam that returns the real contract and assert on the parsed list.

@@ -1,5 +1,9 @@
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 from scripts.t212_portfolio_automation import (
     Candidate,
     OrderPlan,
@@ -177,12 +181,10 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
 
         # Order 1 (VWCEd_EQ) is rejected by the broker on all four attempts
         # (each attempt a non-JSON payload). Order 2 (IMEUa_EQ) places a valid
-        # order on attempt 1; its readback verifies the fill. A tradable-check
-        # pre-flight call is included for every order.
+        # order on attempt 1; its readback verifies the fill. There is no
+        # per-order tradability pre-flight call.
         responses = (
-            ['{"ticker":"VWCEd_EQ","currencyCode":"EUR","primaryExchange":"XETRA"}']
-            + ["not-json-at-all"] * 4
-            + ['{"ticker":"IMEUa_EQ","currencyCode":"EUR","primaryExchange":"XETRA"}']
+            ["not-json-at-all"] * 4
             + ['{"id": 77, "status": "PENDING", "ticker": "IMEUa_EQ", "quantity": 0.32}']
             + ['{"id": 77, "status": "PENDING", "ticker": "IMEUa_EQ", "quantity": 0.32}']
         )
@@ -268,14 +270,11 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("minimum tradable lot", results[0]["reason"])
         self.assertEqual(calls, [])  # lot check happens before any broker call
 
-    async def test_pre_flight_rejects_instrument_not_tradable_before_broker(self):
+    async def test_broker_non_tradable_rejection_is_persisted(self):
         from scripts.t212_portfolio_automation import OrderPlan, PlannedOrder, execute_orders
 
-        # The instrument exists in the live catalogue, but its venue/currency
-        # (NASDAQ / USD) does not match this account's tradable currency
-        # (EUR). The pre-flight check must reject it here with
-        # "instrument cannot be traded" instead of sending the order to the
-        # broker and burning the 4 retries on place_limit_order.
+        # The broker is authoritative: a non-tradable response is recorded and
+        # the ticker is persisted for later research runs.
         catalog_records = [
             {
                 "ticker": "DELISTED_EQ",
@@ -305,22 +304,26 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
 
         async def call_tool(name, args=None):
             calls.append(name)
-            if name == "search_instrument":
-                return _FakeResponse(
-                    '{"ticker":"DELISTED_EQ","currencyCode":"USD","primaryExchange":"NASDAQ"}'
-                )
             if name == "place_limit_order":
-                raise AssertionError("place_limit_order must not be called")
+                return _FakeResponse("Instrument can not be traded.")
             return _FakeResponse("{}")
 
         session = type("S", (), {})()
         session.call_tool = call_tool
         calls = []
-        results = await execute_orders(
-            session, plan, execute=True, candles=None,
-            catalog_records=catalog_records,
-        )
-        self.assertEqual(calls, ["search_instrument"])  # no broker call
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "non-tradable-live.json"
+            blocked = set()
+            results = await execute_orders(
+                session, plan, execute=True, candles=None,
+                catalog_records=catalog_records,
+                non_tradable_tickers=blocked,
+                non_tradable_path=path,
+                non_tradable_environment="live",
+            )
+            self.assertEqual(json.loads(path.read_text())["tickers"], ["DELISTED_EQ"])
+            self.assertEqual(blocked, {"DELISTED_EQ"})
+        self.assertEqual(calls, ["place_limit_order"])
         self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
         self.assertEqual(results[0]["reason"], "instrument cannot be traded")
 
@@ -371,7 +374,24 @@ class ExecuteOrdersBrokerRejectTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(results[0]["status"], "PLACED")
-        self.assertEqual(calls, ["search_instrument", "place_limit_order", "fetch_order"])  # pre-flight + read-back verify
+        self.assertEqual(calls, ["place_limit_order", "fetch_order"])
+
+
+class NonTradableBlocklistTests(unittest.TestCase):
+    def test_prompt_contains_persisted_blocklist(self):
+        from scripts.t212_portfolio_automation import build_llm_prompt
+
+        prompt = build_llm_prompt({}, {"candidates": []}, set(), {"DELISTED_EQ"})
+        self.assertIn("NON-TRADABLE BLOCKLIST", prompt)
+        self.assertIn("DELISTED_EQ", prompt)
+
+    def test_blocklist_is_case_insensitive(self):
+        from scripts.t212_portfolio_automation import _read_non_tradable
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "blocklist.json"
+            path.write_text(json.dumps({"tickers": ["delisted_eq", "  Other_EQ "]}))
+            self.assertEqual(_read_non_tradable(path), {"DELISTED_EQ", "OTHER_EQ"})
 
 
 class CatalogueCrossReferenceTests(unittest.TestCase):
@@ -562,3 +582,267 @@ class DistributingSwapExchangeTests(unittest.TestCase):
         self.assertEqual(resolved.ticker, "VGWLd_EQ")
         self.assertEqual(resolved.exchange, "XETRA")
         self.assertEqual(note, "resolved")
+
+
+class ExecuteOrdersCashGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Pre-trade affordability guard: an order whose notional exceeds the
+    available free cash must be skipped before the broker is called, so a
+    sizing/execution cash mismatch cannot surface as an
+    insufficient-funds rejection."""
+
+    async def test_unaffordable_order_skipped_without_broker_call(self):
+        plan = OrderPlan(
+            orders=[PlannedOrder("VWCEd_EQ", "IE00BK5BQT80", 1.0, 20.0, 20.0, "x")],
+            rejections=[], remaining_cash=100.0,
+        )
+        catalog_records = [
+            {"ticker": "VWCEd_EQ", "isin": "IE00BK5BQT80", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": 0.01},
+        ]
+        calls = []
+
+        class _Block:
+            def __init__(self, text):
+                self.text = text
+
+        class _FakeResponse:
+            def __init__(self, text):
+                self.content = [_Block(text)]
+
+        async def call_tool(name, args=None):
+            calls.append(name)
+            return _FakeResponse('{"id": 99, "status": "PENDING"}')
+
+        session = type("S", (), {})()
+        session.call_tool = call_tool
+        results = await execute_orders(
+            session, plan, execute=True, candles=None,
+            catalog_records=catalog_records, free_cash=10.0,
+        )
+        self.assertEqual(calls, [])  # no broker call at all
+        self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
+        self.assertIn("insufficient free cash", results[0]["reason"])
+
+    async def test_affordable_order_still_places(self):
+        plan = OrderPlan(
+            orders=[PlannedOrder("VWCEd_EQ", "IE00BK5BQT80", 1.0, 20.0, 20.0, "x")],
+            rejections=[], remaining_cash=100.0,
+        )
+        catalog_records = [
+            {"ticker": "VWCEd_EQ", "isin": "IE00BK5BQT80", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": 0.01},
+        ]
+        calls = []
+
+        class _Block:
+            def __init__(self, text):
+                self.text = text
+
+        class _FakeResponse:
+            def __init__(self, text):
+                self.content = [_Block(text)]
+
+        async def call_tool(name, args=None):
+            calls.append(name)
+            return _FakeResponse('{"id": 99, "status": "PENDING"}')
+
+        session = type("S", (), {})()
+        session.call_tool = call_tool
+        results = await execute_orders(
+            session, plan, execute=True, candles=None,
+            catalog_records=catalog_records, free_cash=100.0,
+        )
+        self.assertEqual(results[0]["status"], "PLACED")
+        self.assertEqual(calls[0], "place_limit_order")
+
+
+class _RespBlock:
+    def __init__(self, text):
+        self.text = text
+
+
+class _Resp:
+    def __init__(self, text):
+        self.content = [_RespBlock(text)]
+
+
+async def _instant_sleep(_seconds):
+    return None
+
+
+async def _run_execute(plan, *, catalog_records=None, learned_min_lots=None,
+                      min_lots_path=None, min_order_value=1.0, candles=None,
+                      place_responses=None, fetch_response='{"id": 99, "status": "PENDING"}'):
+    """Run execute_orders with a scripted MCP session; returns
+    (results, place_args, calls) where place_args captures each
+    place_limit_order payload (so the sent/bumped quantity is assertable)."""
+    place_args = []
+    calls = []
+    responses = list(place_responses or [])
+
+    async def call_tool(name, args=None):
+        calls.append((name, args))
+        if name == "place_limit_order":
+            place_args.append(args)
+            if responses:
+                return _Resp(responses.pop(0))
+            return _Resp('{"id": 99, "status": "PENDING"}')
+        if name == "fetch_order":
+            return _Resp(fetch_response)
+        return _Resp('{}')
+
+    session = type("S", (), {})()
+    session.call_tool = call_tool  # type: ignore[attr-defined]
+    results = await execute_orders(
+        session, plan, execute=True, candles=candles,
+        catalog_records=catalog_records,
+        learned_min_lots=learned_min_lots,
+        min_lots_path=min_lots_path,
+        min_order_value=min_order_value,
+    )
+    return results, place_args, calls
+
+
+class MinLotsAndFloorTests(unittest.IsolatedAsyncioTestCase):
+    """Fix 1: the pre-trade lot gate blocks sub-min orders once the minimum
+    lot is known (catalogue or broker-learned). Fix 2: orders meet the EUR
+    minimum order value at the price actually sent, and a price refresh
+    preserves the planned order value instead of leaving a stale quantity."""
+
+    async def test_learned_min_lot_blocks_iwleq_below_min_before_broker(self):
+        # Live catalogue has IWLEq_EQ minTradeQuantity null; the broker-learned
+        # min (0.09933939) must still block a 0.03 order before any broker call.
+        catalog_records = [
+            {"ticker": "IWLEq_EQ", "isin": "IE00BKBF6H24", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": None},
+        ]
+        learned = {"IE00BKBF6H24": 0.09933939, "IWLEQ_EQ": 0.09933939}
+        plan = OrderPlan(
+            orders=[PlannedOrder("IWLEq_EQ", "IE00BKBF6H24", 0.03, 10.07, 0.3021, "stale-price small order")],
+            rejections=[], remaining_cash=100.0,
+        )
+        results, place_args, calls = await _run_execute(
+            plan, catalog_records=catalog_records, learned_min_lots=learned)
+        self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
+        self.assertIn("minimum tradable lot", results[0]["reason"])
+        self.assertEqual(results[0]["quantity"], 0.03)
+        self.assertEqual(calls, [])  # no broker call at all
+
+    async def test_min_order_value_bumps_sub_euro_order_to_floor(self):
+        # 0.02 >= min lot 0.01 but 0.02 x 10.0 = EUR0.20 < EUR1.0 floor:
+        # must be bumped to EUR1.0 (0.10 shares) before sending.
+        catalog_records = [
+            {"ticker": "VWCEd_EQ", "isin": "IE00BK5BQT80", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": 0.01},
+        ]
+        plan = OrderPlan(
+            orders=[PlannedOrder("VWCEd_EQ", "IE00BK5BQT80", 0.02, 10.0, 0.20, "sub-euro")],
+            rejections=[], remaining_cash=100.0,
+        )
+        results, place_args, calls = await _run_execute(
+            plan, catalog_records=catalog_records, min_order_value=1.0)
+        self.assertEqual(results[0]["status"], "PLACED")
+        self.assertAlmostEqual(place_args[0]["quantity"], 0.10)
+        self.assertAlmostEqual(place_args[0]["limit_price"], 10.0)
+
+    async def test_refresh_recompute_preserves_notional_for_stale_price(self):
+        # Plan sized EUR1.0 on a stale price (33.333 -> 0.03 shares); execution
+        # refreshes to the 10.07 close and must recompute the quantity from the
+        # notional so the order is 0.10, not the stale 0.03.
+        catalog_records = [
+            {"ticker": "IWLEq_EQ", "isin": "IE00BKBF6H24", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": 0.09933939},
+        ]
+        plan = OrderPlan(
+            orders=[PlannedOrder("IWLEq_EQ", "IE00BKBF6H24", 0.03, 33.333, 1.0, "stale price")],
+            rejections=[], remaining_cash=100.0,
+        )
+        candles = {"IWLEq_EQ": {"candles": {"last_close": 10.07}}}
+        results, place_args, calls = await _run_execute(
+            plan, catalog_records=catalog_records, candles=candles)
+        self.assertEqual(results[0]["status"], "PLACED")
+        self.assertAlmostEqual(place_args[0]["quantity"], 0.10)
+        self.assertAlmostEqual(place_args[0]["limit_price"], 10.07)
+
+    async def test_auto_learn_parses_persists_and_gate_blocks_next_run(self):
+        from scripts.t212_portfolio_automation import (
+            _extract_min_quantity_error, _learn_min_lot, _read_min_lots,
+            resolve_min_trade_quantity,
+        )
+        self.assertEqual(
+            _extract_min_quantity_error('{"detail":"must trade at least 0.09933939"}'),
+            0.09933939)
+        self.assertIsNone(_extract_min_quantity_error("price too far"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "min-lots-live.json"
+            learned: dict[str, float] = {}
+            self.assertTrue(_learn_min_lot(
+                learned, "IE00BKBF6H24", "IWLEq_EQ", 0.09933939, path, "live"))
+            self.assertEqual(_read_min_lots(path).get("IE00BKBF6H24"), 0.09933939)
+            # resolve prefers the learned value over a null catalogue entry
+            self.assertEqual(
+                resolve_min_trade_quantity(
+                    "IWLEq_EQ", "IE00BKBF6H24",
+                    [{"ticker": "IWLEq_EQ", "isin": "IE00BKBF6H24", "minTradeQuantity": None}],
+                    learned), 0.09933939)
+
+    async def test_broker_min_quantity_rejection_learns_and_next_run_blocks(self):
+        from scripts.t212_portfolio_automation import OrderPlan, PlannedOrder, _read_min_lots
+        # BIGMIN_EQ has an unknown catalogue lot; a 2-share EUR20 order is below
+        # the broker's 5-share lot. The rejection must be learned + persisted,
+        # and the next run blocks 2 < 5 before the broker.
+        catalog_records = [
+            {"ticker": "BIGMIN_EQ", "isin": "IE00BIGMIN01", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": None},
+        ]
+        plan = OrderPlan(
+            orders=[PlannedOrder("BIGMIN_EQ", "IE00BIGMIN01", 2.0, 10.0, 20.0, "below large min lot")],
+            rejections=[], remaining_cash=100.0,
+        )
+        err = "not-json must trade at least 5"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "min-lots-live.json"
+            learned: dict[str, float] = {}
+            # Patch retry backoff so the 4-attempt non-JSON path is instant.
+            with mock.patch("asyncio.sleep", _instant_sleep):
+                results, place_args, calls = await _run_execute(
+                    plan, catalog_records=catalog_records, learned_min_lots=learned,
+                    min_lots_path=path, place_responses=[err] * 4)
+            self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
+            self.assertIn("must trade at least 5", results[0]["diagnostic"])
+            self.assertEqual(learned.get("IE00BIGMIN01"), 5.0)
+            self.assertEqual(_read_min_lots(path).get("IE00BIGMIN01"), 5.0)
+            # Next run with the learned min: gate blocks 2 < 5 before the broker.
+            plan2 = OrderPlan(
+                orders=[PlannedOrder("BIGMIN_EQ", "IE00BIGMIN01", 2.0, 10.0, 20.0, "below large min lot")],
+                rejections=[], remaining_cash=100.0,
+            )
+            results2, place_args2, calls2 = await _run_execute(
+                plan2, catalog_records=catalog_records, learned_min_lots=learned)
+            self.assertEqual(results2[0]["status"], "REJECTED_BY_BROKER")
+            self.assertIn("minimum tradable lot", results2[0]["reason"])
+            self.assertEqual(calls2, [])
+
+    async def test_seeded_live_min_lot_blocks_iwleq(self):
+        from scripts.t212_portfolio_automation import (
+            OrderPlan, PlannedOrder, _min_lots_path, _read_min_lots,
+        )
+        home = Path(os.environ.get("HERMES_HOME", "/opt/data/profiles/fin"))
+        path = _min_lots_path(home, "live")
+        if not path.exists():
+            self.skipTest(f"seed file not present: {path}")
+        learned = _read_min_lots(path)
+        self.assertEqual(learned.get("IE00BKBF6H24"), 0.09933939)
+        catalog_records = [
+            {"ticker": "IWLEq_EQ", "isin": "IE00BKBF6H24", "type": "ETF",
+             "currencyCode": "EUR", "minTradeQuantity": None},
+        ]
+        plan = OrderPlan(
+            orders=[PlannedOrder("IWLEq_EQ", "IE00BKBF6H24", 0.03, 10.07, 0.3021, "stale-price small order")],
+            rejections=[], remaining_cash=100.0,
+        )
+        results, place_args, calls = await _run_execute(
+            plan, catalog_records=catalog_records, learned_min_lots=learned)
+        self.assertEqual(results[0]["status"], "REJECTED_BY_BROKER")
+        self.assertIn("minimum tradable lot", results[0]["reason"])
+        self.assertEqual(calls, [])
